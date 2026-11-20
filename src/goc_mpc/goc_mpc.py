@@ -25,6 +25,8 @@ from ._ext.goc_mpc import (
     CandidateSet,
     RouteSolution,
     solve_routes,
+    VariableCoupling,
+    detect_variable_couplings,
     InitialGuess,
     PropagationOracle,
     CollisionChecker,

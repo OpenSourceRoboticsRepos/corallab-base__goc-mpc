@@ -13,11 +13,15 @@ struct GraphOfConstraints;
 
 // Routes over an initialization oracle's configurations, as a MILP.
 //
-// Each (node, agent) the oracle placed in a feasible assignment
-// (guess.feasible) has one configuration; the MILP chooses one of those
-// assignments (a selector binary each) and, per agent, a route from the
-// depot (its x0 configuration) through exactly the nodes the assignment has
-// it visit (arc binaries, flow conservation), ending at a free sink. A
+// The MILP chooses options: with per-coupling options (guess.couplings),
+// one feasible assignment of each coupling's variables (a selector binary
+// per option, one chosen per coupling), so any combination of the
+// couplings' options; otherwise one of the whole feasible assignments
+// (guess.feasible). The chosen options give the role assignment and which
+// agent visits each node. Each (node, agent) an option places has one
+// configuration, the first option's that has the agent there. Per agent, a
+// route runs from the depot (its x0 configuration) through exactly the
+// nodes it visits (arc binaries, flow conservation), ending at a free sink. A
 // timestamp per node, shared by every agent visiting it, orders the routes:
 // each used arc moves strictly forward in time, and the graph's orderings
 // (hard, and conditional through the shared routing helpers) hold between

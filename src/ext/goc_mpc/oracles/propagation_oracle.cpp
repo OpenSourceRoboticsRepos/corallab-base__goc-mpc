@@ -7,6 +7,7 @@
 #include <future>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -20,6 +21,7 @@
 #include "../graph_of_constraints.hpp"
 #include "../waypoint_common.hpp"
 #include "../../utils.hpp"
+#include "variable_couplings.hpp"
 
 namespace {
 
@@ -141,7 +143,9 @@ void Merge(std::set<T>* into, const std::set<T>& from) {
 }
 
 // An assignment's relations, read once; Run propagates them for one
-// setting of the choices.
+// setting of the choices. With a `scope`, only that coupling's: its
+// variables' and fixed agents' visits, the relations covering only its
+// entities, and its objects' stationarity.
 class Model {
 public:
 	struct Context {
@@ -159,13 +163,15 @@ public:
 		LocalNLPSolver local_solver;
 	};
 
-	Model(const Context& context, const std::map<int, int>& assignment)
-		: c(context), g(context.g), sub(context.sub), asg(assignment), wd(context.g.workspace_dim),
+	Model(const Context& context, const std::map<int, int>& assignment, const VariableCoupling* scope = nullptr)
+		: c(context), g(context.g), sub(context.sub), asg(assignment), scope(scope), wd(context.g.workspace_dim),
 		  n_V(context.sub.num_nodes()) {
 		visits.resize(n_V);
 		for (int sg = 0; sg < n_V; ++sg) {
-			visits[sg] = c.pre.required_at[sg];
+			for (int j : c.pre.required_at[sg])
+				if (InScope({}, {}, {j})) visits[sg].insert(j);
 			for (int var : c.pre.roles_at[sg]) {
+				if (!InScope({var}, {}, {})) continue;
 				const auto it = asg.find(var);
 				if (it != asg.end()) visits[sg].insert(it->second);
 			}
@@ -197,7 +203,13 @@ private:
 	const GraphOfConstraints& g;
 	const SubgraphOfConstraints& sub;
 	const std::map<int, int> asg;
+	const VariableCoupling* scope;
 	const int wd, n_V;
+
+	bool InScope(const CouplingEntities& e) const { return scope == nullptr || scope->covers(e); }
+	bool InScope(std::set<int> vars, std::set<int> objects, std::set<int> agents) const {
+		return InScope(CouplingEntities{std::move(vars), std::move(objects), std::move(agents)});
+	}
 
 	std::vector<std::set<int>> visits;
 	// Subgraph nodes in the order of the hard orderings.
@@ -409,11 +421,13 @@ private:
 
 	void ReadConstraints() {
 		for (const auto& [phi_id, rec] : sub.get_subgraph_symbolic_ops()) {
+			if (!InScope(NodeConstraintEntities(g, phi_id, rec))) continue;
 			const int sg = sub.subgraph_id(rec.node);
 			AddFormula(rec.formula, [&](const Variable& v) { return Plain(v, sg); }, true,
 				   fmt::format("node constraint {} at node {}", phi_id, rec.node));
 		}
 		for (const auto& [phi_id, rec] : sub.get_subgraph_symbolic_edge_ops()) {
+			if (!InScope(EdgeConstraintEntities(g, rec))) continue;
 			const std::string where = fmt::format("edge constraint {} on ({}, {})", phi_id, rec.u_node, rec.v_node);
 			const int sg_u = sub.subgraph_id(rec.u_node), sg_v = sub.subgraph_id(rec.v_node);
 			if (rec.along_edge) {
@@ -430,6 +444,7 @@ private:
 
 	void ReadHolds() {
 		for (const auto& [hold_id, hold] : sub.get_subgraph_hold_ops()) {
+			if (!InScope(HoldEntities(hold))) continue;
 			const std::string where = fmt::format("hold {} on ({}, {})", hold_id, hold.u_node, hold.v_node);
 			const int sg_v = sub.subgraph_id(hold.v_node);
 			if (sg_v < 0) continue;
@@ -501,6 +516,7 @@ private:
 			const int sg_a = node_a >= 0 ? sub.subgraph_id(node_a) : -1;
 			const int sg_b = sub.subgraph_id(node_b);
 			for (int o = 0; o < g.num_objects; ++o) {
+				if (!InScope({}, {o}, {})) continue;
 				bool gated = false;
 				for (const auto& [hold_id, hold] : g.hold_ops) {
 					if (std::find(hold.held_point_ids.begin(), hold.held_point_ids.end(), o) ==
@@ -1499,10 +1515,11 @@ Search Backjump(const Model& model, int propagations, int threads) {
 PropagationOracle::PropagationOracle(std::map<int, std::shared_ptr<IkSolver>> ik_solvers,
 				     std::shared_ptr<CollisionChecker> collision_checker, int max_assignments, int samples,
 				     int propagations, int threads, double tolerance, std::set<int> local_agents,
-				     LocalNLPSolver local_solver)
+				     LocalNLPSolver local_solver, bool per_coupling)
 	: _ik_solvers(std::move(ik_solvers)), _collision_checker(std::move(collision_checker)),
 	  _max_assignments(max_assignments), _samples(samples), _propagations(propagations), _threads(threads),
-	  _tolerance(tolerance), _local_agents(std::move(local_agents)), _local_solver(local_solver) {
+	  _tolerance(tolerance), _local_agents(std::move(local_agents)), _local_solver(local_solver),
+	  _per_coupling(per_coupling) {
 	for (const auto& [agent, solver] : _ik_solvers)
 		if (!solver) throw std::invalid_argument(fmt::format("PropagationOracle: agent {}'s IK solver is None", agent));
 	if (max_assignments < 1 || samples < 1 || propagations < 1 || threads < 1)
@@ -1577,25 +1594,14 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 				     _samples,    _tolerance,     _local_agents, _local_solver};
 	InitialGuess guess;
 	guess.nodes = request.nodes;
-	std::vector<std::vector<Pair>> nogoods;
-	std::vector<std::string> summary;
-	std::optional<Outcome> best;
-	std::vector<std::string> best_unresolved;
-	std::map<int, int> best_asg;
 	auto worse = [](const Outcome& a, const Outcome& b) {
 		return std::make_tuple(a.failed, a.violations.size(), a.violation) >
 		       std::make_tuple(b.failed, b.violations.size(), b.violation);
 	};
-	auto excluded = [&](const std::map<int, int>& asg) {
-		for (const auto& ng : nogoods) {
-			bool all = true;
-			for (const auto& [var, j] : ng) {
-				const auto it = asg.find(var);
-				all = all && it != asg.end() && it->second == j;
-			}
-			if (all) return true;
-		}
-		return false;
+	auto named = [](const std::vector<Pair>& pairs) {
+		std::vector<std::string> out;
+		for (const auto& [var, j] : pairs) out.push_back(fmt::format("var {} -> agent {}", var, j));
+		return fmt::format("[{}]", fmt::join(out, ", "));
 	};
 	auto consistent = [&](const std::map<int, int>& asg) {
 		for (const auto& [a, b] : graph.var_ineq_pairs) {
@@ -1611,81 +1617,181 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 		}
 		return true;
 	};
-	auto named = [](const std::vector<Pair>& pairs) {
-		std::vector<std::string> out;
-		for (const auto& [var, j] : pairs) out.push_back(fmt::format("var {} -> agent {}", var, j));
-		return fmt::format("[{}]", fmt::join(out, ", "));
+	// Every IK pose solved, once however many assignments solved it alike.
+	auto add_candidates = [&](std::vector<CandidateSet>& found_sets, const std::map<int, int>& asg) {
+		for (CandidateSet& found : found_sets) {
+			auto same = [&](const CandidateSet& c) {
+				if (c.node != found.node || c.agent != found.agent || c.link != found.link ||
+				    !c.world_T_link.isApprox(found.world_T_link, 1e-12) ||
+				    c.configurations.size() != found.configurations.size() || c.chosen != found.chosen)
+					return false;
+				for (size_t b = 0; b < c.configurations.size(); ++b)
+					if (!c.configurations[b].isApprox(found.configurations[b], 1e-12)) return false;
+				return true;
+			};
+			const auto it = std::find_if(guess.candidates.begin(), guess.candidates.end(), same);
+			if (it != guess.candidates.end()) {
+				it->assignments.push_back(asg);
+			} else {
+				found.assignments = {asg};
+				guess.candidates.push_back(std::move(found));
+			}
+		}
 	};
 
-	std::map<int, int> asg;
-	std::function<void(size_t)> enumerate = [&](size_t k) {
-		if (guess.assignments_tried >= _max_assignments) return;
-		if (k == vars.size()) {
-			if (excluded(asg)) return;
-			++guess.assignments_tried;
-			const Model model(context, asg);
-			Search search = Backjump(model, _propagations, _threads);
-			Outcome& outcome = search.outcome;
-			summary.push_back(fmt::format(
-				"assignment {}: {} after {} propagations",
-				named(std::vector<Pair>(asg.begin(), asg.end())),
-				outcome.failed ? "failed: " + outcome.failure.what
-				: outcome.violations.empty() ? std::string("ok")
-							     : fmt::format("{} violations", outcome.violations.size()),
-				search.runs));
-			for (CandidateSet& found : outcome.candidates) {
-				auto same = [&](const CandidateSet& c) {
-					if (c.node != found.node || c.agent != found.agent || c.link != found.link ||
-					    !c.world_T_link.isApprox(found.world_T_link, 1e-12) ||
-					    c.configurations.size() != found.configurations.size() || c.chosen != found.chosen)
-						return false;
-					for (size_t b = 0; b < c.configurations.size(); ++b)
-						if (!c.configurations[b].isApprox(found.configurations[b], 1e-12)) return false;
-					return true;
-				};
-				const auto it = std::find_if(guess.candidates.begin(), guess.candidates.end(), same);
-				if (it != guess.candidates.end()) {
-					it->assignments.push_back(asg);
-				} else {
-					found.assignments = {asg};
-					guess.candidates.push_back(std::move(found));
+	// The assignments of the variables vars[rows] in preference order, up to
+	// max_assignments, each propagated (only `scope`'s relations, if given).
+	struct Enumeration {
+		std::vector<AssignmentGuess> feasible;
+		std::vector<std::vector<Pair>> nogoods;
+		std::vector<std::string> summary;
+		std::optional<Outcome> best;
+		std::vector<std::string> best_unresolved;
+		std::map<int, int> best_asg;
+		int tried = 0;
+	};
+	auto enumerate_assignments = [&](const std::vector<size_t>& rows, const VariableCoupling* scope) {
+		Enumeration en;
+		auto excluded = [&](const std::map<int, int>& asg) {
+			for (const auto& ng : en.nogoods) {
+				bool all = true;
+				for (const auto& [var, j] : ng) {
+					const auto it = asg.find(var);
+					all = all && it != asg.end() && it->second == j;
+				}
+				if (all) return true;
+			}
+			return false;
+		};
+		std::map<int, int> asg;
+		std::function<void(size_t)> step = [&](size_t k) {
+			if (en.tried >= _max_assignments) return;
+			if (k == rows.size()) {
+				if (excluded(asg)) return;
+				++en.tried;
+				const Model model(context, asg, scope);
+				Search search = Backjump(model, _propagations, _threads);
+				Outcome& outcome = search.outcome;
+				en.summary.push_back(fmt::format(
+					"assignment {}: {} after {} propagations",
+					named(std::vector<Pair>(asg.begin(), asg.end())),
+					outcome.failed ? "failed: " + outcome.failure.what
+					: outcome.violations.empty() ? std::string("ok")
+								     : fmt::format("{} violations", outcome.violations.size()),
+					search.runs));
+				add_candidates(outcome.candidates, asg);
+				for (const auto& ng : search.nogoods) {
+					en.nogoods.push_back(ng);
+					en.summary.push_back("  infeasible together: " + named(ng));
+				}
+				if (!outcome.failed && outcome.violations.empty())
+					en.feasible.push_back({asg, outcome.X, outcome.routes});
+				if (!en.best || worse(*en.best, outcome)) {
+					en.best = std::move(outcome);
+					en.best_asg = asg;
+					en.best_unresolved = model.unresolved;
+				}
+				return;
+			}
+			const int var = vars[rows[k]];
+			for (int j : candidates[rows[k]]) {
+				asg[var] = j;
+				if (consistent(asg)) step(k + 1);
+				asg.erase(var);
+			}
+		};
+		step(0);
+		return en;
+	};
+
+	if (!_per_coupling) {
+		std::vector<size_t> rows(vars.size());
+		std::iota(rows.begin(), rows.end(), 0);
+		Enumeration en = enumerate_assignments(rows, nullptr);
+		guess.assignments_tried = en.tried;
+		guess.feasible = std::move(en.feasible);
+		guess.infeasible_assignments = std::move(en.nogoods);
+		guess.log = std::move(en.summary);
+		if (en.best) {
+			guess.success = !en.best->failed && en.best->violations.empty();
+			guess.X = std::move(en.best->X);
+			guess.routes = std::move(en.best->routes);
+			guess.assignments = en.best_asg;
+			guess.log.insert(guess.log.end(), en.best->log.begin(), en.best->log.end());
+			guess.violations = std::move(en.best->violations);
+			if (en.best->failed) guess.violations.push_back("failed: " + en.best->failure.what);
+			guess.unresolved = std::move(en.best_unresolved);
+		} else {
+			guess.log.push_back("no assignment satisfies the graph's assignment restrictions");
+		}
+		guess.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+		return guess;
+	}
+
+	// Per coupling: enumerate its own variables' assignments, then join each
+	// coupling's first feasible option (else its least violated) into the guess.
+	std::map<int, size_t> row_of_var;
+	for (size_t k = 0; k < vars.size(); ++k) row_of_var[vars[k]] = k;
+	std::map<int, int> row_of_node;
+	for (size_t r = 0; r < nodes.size(); ++r) row_of_node[nodes[r]] = static_cast<int>(r);
+	guess.X = Eigen::MatrixXd::Constant(static_cast<int>(nodes.size()), graph.total_dim, kNaN);
+	guess.routes.assign(graph.num_agents, {});
+	guess.success = true;
+	for (int o = 0; o < graph.num_objects; ++o)
+		for (int k = 0; k < graph.object_ambient_dim(o); ++k)
+			guess.X.col(graph.object_col_offset(o) + k).setConstant(request.x0(graph.object_col_offset(o) + k));
+	for (const VariableCoupling& cp : DetectVariableCouplings(graph, subgraph)) {
+		if (cp.nodes.empty() && cp.variables.empty()) continue;  // nothing references it: x0
+		std::vector<size_t> rows;
+		for (int var : cp.variables) rows.push_back(row_of_var.at(var));
+		Enumeration en = enumerate_assignments(rows, &cp);
+		const std::string label = fmt::format("coupling vars {} objects {} agents {}", cp.variables, cp.objects, cp.agents);
+		guess.assignments_tried += en.tried;
+		guess.infeasible_assignments.insert(guess.infeasible_assignments.end(), en.nogoods.begin(), en.nogoods.end());
+		guess.log.push_back(fmt::format("{}: {} assignment(s) tried, {} feasible", label, en.tried, en.feasible.size()));
+		for (const std::string& line : en.summary) guess.log.push_back("  " + line);
+
+		const Eigen::MatrixXd* X = nullptr;
+		const std::vector<std::vector<int>>* routes = nullptr;
+		const std::map<int, int>* asg = nullptr;
+		if (!en.feasible.empty()) {
+			X = &en.feasible.front().X, routes = &en.feasible.front().routes, asg = &en.feasible.front().assignments;
+		} else if (en.best) {
+			guess.success = false;
+			X = &en.best->X, routes = &en.best->routes, asg = &en.best_asg;
+			for (const std::string& v : en.best->violations) guess.violations.push_back(label + ": " + v);
+			if (en.best->failed) guess.violations.push_back(label + ": failed: " + en.best->failure.what);
+			for (const std::string& u : en.best_unresolved) guess.unresolved.push_back(label + ": " + u);
+		} else {
+			guess.success = false;
+			guess.violations.push_back(label + ": no assignment satisfies the graph's assignment restrictions");
+		}
+		if (X != nullptr) {
+			for (int o : cp.objects) {
+				const int off = graph.object_col_offset(o), w = graph.object_ambient_dim(o);
+				guess.X.middleCols(off, w) = X->middleCols(off, w);
+			}
+			for (int j = 0; j < graph.num_agents; ++j) {
+				const int off = graph.agent_col_offset(j), w = graph.robot_ambient_dim(j);
+				for (int u : (*routes)[j]) {
+					guess.X.row(row_of_node.at(u)).segment(off, w) = X->row(row_of_node.at(u)).segment(off, w);
+					guess.routes[j].push_back(u);
 				}
 			}
-			for (const auto& ng : search.nogoods) {
-				nogoods.push_back(ng);
-				summary.push_back("  infeasible together: " + named(ng));
-			}
-			if (!outcome.failed && outcome.violations.empty())
-				guess.feasible.push_back({asg, outcome.X, outcome.routes});
-			if (!best || worse(*best, outcome)) {
-				best = std::move(outcome);
-				best_asg = asg;
-				best_unresolved = model.unresolved;
-			}
-			return;
+			guess.assignments.insert(asg->begin(), asg->end());
 		}
-		for (int j : candidates[k]) {
-			asg[vars[k]] = j;
-			if (consistent(asg)) enumerate(k + 1);
-			asg.erase(vars[k]);
-		}
-	};
-	enumerate(0);
-
-	guess.infeasible_assignments = nogoods;
-	guess.log = std::move(summary);
-	if (best) {
-		guess.success = !best->failed && best->violations.empty();
-		guess.X = std::move(best->X);
-		guess.routes = std::move(best->routes);
-		guess.assignments = best_asg;
-		guess.log.insert(guess.log.end(), best->log.begin(), best->log.end());
-		guess.violations = std::move(best->violations);
-		if (best->failed) guess.violations.push_back("failed: " + best->failure.what);
-		guess.unresolved = std::move(best_unresolved);
-	} else {
-		guess.log.push_back("no assignment satisfies the graph's assignment restrictions");
+		guess.couplings.push_back({cp.variables, cp.objects, cp.agents, cp.nodes, std::move(en.feasible),
+					   std::move(en.nogoods), en.tried});
 	}
+	for (auto& route : guess.routes)
+		std::sort(route.begin(), route.end(), [&](int a, int b) {
+			return rank[subgraph.subgraph_id(a)] < rank[subgraph.subgraph_id(b)];
+		});
+	if (!consistent(guess.assignments)) {
+		guess.success = false;
+		guess.violations.push_back("the couplings' joined assignment breaks the graph's assignment restrictions");
+	}
+	if (guess.success) guess.feasible.push_back({guess.assignments, guess.X, guess.routes});
 	guess.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 	return guess;
 }

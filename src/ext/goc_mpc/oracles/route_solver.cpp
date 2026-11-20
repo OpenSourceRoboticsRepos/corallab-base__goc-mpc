@@ -36,11 +36,38 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	RouteSolution out;
 	out.nodes = guess.nodes;
 	const std::vector<int>& nodes = guess.nodes;
-	const int n_A = graph.num_agents, F = static_cast<int>(guess.feasible.size());
-	if (F == 0) {
-		out.log.push_back("no feasible assignment in the guess");
-		return out;
+	const int n_A = graph.num_agents;
+
+	// What the MILP selects from: one option per group. With per-coupling
+	// choices (guess.couplings), a group per coupling, an option per
+	// feasible assignment of its variables, covering the coupling's objects
+	// and its agents' visits; otherwise one group of the whole feasible
+	// assignments.
+	struct Option {
+		int group;
+		const AssignmentGuess* guess;
+		const std::vector<int>* objects;  // null: the option covers every column
+	};
+	std::vector<Option> choices;
+	int n_groups = 0;
+	if (!guess.couplings.empty()) {
+		for (const CouplingOptions& c : guess.couplings) {
+			if (c.feasible.empty()) {
+				out.log.push_back(fmt::format("coupling of variables {} has no feasible option", c.variables));
+				return out;
+			}
+			for (const AssignmentGuess& o : c.feasible) choices.push_back({n_groups, &o, &c.objects});
+			++n_groups;
+		}
+	} else {
+		if (guess.feasible.empty()) {
+			out.log.push_back("no feasible assignment in the guess");
+			return out;
+		}
+		for (const AssignmentGuess& o : guess.feasible) choices.push_back({0, &o, nullptr});
+		n_groups = 1;
 	}
+	const int F = static_cast<int>(choices.size());
 	const SubgraphOfConstraints subgraph(const_cast<GraphOfConstraints*>(&graph), nodes);
 	const RoutingPresolve presolve = BuildRoutingPresolve(graph, subgraph);
 	const int n_V = subgraph.num_nodes();
@@ -58,7 +85,7 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	std::vector<std::vector<Eigen::VectorXd>> q(n_V, std::vector<Eigen::VectorXd>(n_A));
 	std::vector<std::vector<std::vector<bool>>> visits(F, std::vector<std::vector<bool>>(n_A, std::vector<bool>(n_V)));
 	for (int f = 0; f < F; ++f) {
-		const AssignmentGuess& fa = guess.feasible[f];
+		const AssignmentGuess& fa = *choices[f].guess;
 		if (fa.X.rows() != static_cast<int>(nodes.size()) || fa.X.cols() != graph.total_dim)
 			throw std::invalid_argument("SolveRoutes: a feasible guess's X doesn't match the guess's nodes");
 		for (int j = 0; j < n_A; ++j)
@@ -76,9 +103,13 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	}
 
 	MathematicalProgram prog;
-	// Assignment selector, and the assignment matrix it implies.
+	// Option selectors, one per group, and the assignment matrix they imply.
 	const VectorXDecisionVariable s = prog.NewBinaryVariables(F, "s");
-	prog.AddLinearEqualityConstraint(Eigen::RowVectorXd::Ones(F), 1.0, s);
+	{
+		std::vector<Expression> chosen(n_groups);
+		for (int f = 0; f < F; ++f) chosen[choices[f].group] += Expression(s(f));
+		for (const Expression& e : chosen) prog.AddLinearEqualityConstraint(e, 1.0);
+	}
 	const int n_vars = subgraph.num_variables();
 	const MatrixXDecisionVariable A = prog.NewContinuousVariables(n_vars, n_A, "Assignments");
 	std::vector<int> var_of_row(n_vars, -1);
@@ -87,8 +118,8 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		for (int j = 0; j < n_A; ++j) {
 			Expression e = Expression(A(k, j));
 			for (int f = 0; f < F; ++f) {
-				const auto it = guess.feasible[f].assignments.find(var_of_row[k]);
-				if (it != guess.feasible[f].assignments.end() && it->second == j) e -= Expression(s(f));
+				const auto it = choices[f].guess->assignments.find(var_of_row[k]);
+				if (it != choices[f].guess->assignments.end() && it->second == j) e -= Expression(s(f));
 			}
 			prog.AddLinearEqualityConstraint(e, 0.0);
 		}
@@ -189,11 +220,35 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	}
 	out.success = true;
 	out.objective = result.get_optimal_cost();
-	int chosen = 0;
+	// The chosen options: their assignments, and their columns of X: each
+	// agent's where it visits, each object's from the option placing it
+	// (else the guess's, x0 for an object nothing references).
+	std::vector<int> chosen;
 	for (int f = 0; f < F; ++f)
-		if (result.GetSolution(s(f)) > 0.5) chosen = f;
-	out.assignments = guess.feasible[chosen].assignments;
-	out.X = guess.feasible[chosen].X;
+		if (result.GetSolution(s(f)) > 0.5) chosen.push_back(f);
+	out.X = guess.X;
+	for (int j = 0; j < n_A; ++j)
+		out.X.middleCols(graph.agent_col_offset(j), graph.robot_ambient_dim(j))
+			.setConstant(std::numeric_limits<double>::quiet_NaN());
+	for (int f : chosen) {
+		const AssignmentGuess& o = *choices[f].guess;
+		out.assignments.insert(o.assignments.begin(), o.assignments.end());
+		if (choices[f].objects == nullptr) {
+			out.X = o.X;
+			continue;
+		}
+		for (int obj : *choices[f].objects) {
+			const int off = graph.object_col_offset(obj), w = graph.object_ambient_dim(obj);
+			out.X.middleCols(off, w) = o.X.middleCols(off, w);
+		}
+		for (int j = 0; j < n_A; ++j) {
+			const int off = graph.agent_col_offset(j), w = graph.robot_ambient_dim(j);
+			for (int node : o.routes.at(j)) {
+				const int sg = subgraph.subgraph_id(node);
+				if (sg >= 0) out.X.row(row_of[sg]).segment(off, w) = o.X.row(row_of[sg]).segment(off, w);
+			}
+		}
+	}
 	// Each agent's route: follow its used arcs from the depot.
 	out.routes.assign(n_A, {});
 	out.agent_costs.assign(n_A, 0.0);
@@ -222,15 +277,16 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	std::vector<std::pair<double, int>> by_time;
 	for (int sg = 0; sg < n_V; ++sg) {
 		bool visited = false;
-		for (int j = 0; j < n_A; ++j) visited = visited || visits[chosen][j][sg];
+		for (int f : chosen)
+			for (int j = 0; j < n_A; ++j) visited = visited || visits[f][j][sg];
 		if (visited) by_time.push_back({result.GetSolution(t(sg + 1)), node_of[sg]});
 	}
 	std::sort(by_time.begin(), by_time.end());
 	for (const auto& [time, node] : by_time) out.order.push_back(node);
 	std::vector<std::string> named;
 	for (const auto& [var, j] : out.assignments) named.push_back(fmt::format("var {} -> agent {}", var, j));
-	out.log.push_back(fmt::format("{}: {} feasible assignments, {} arcs; chose [{}], cost {:.4f}", out.solver, F,
-				      out.arcs, fmt::join(named, ", "), out.cost));
+	out.log.push_back(fmt::format("{}: {} options in {} group(s), {} arcs; chose [{}], cost {:.4f}", out.solver, F,
+				      n_groups, out.arcs, fmt::join(named, ", "), out.cost));
 	out.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	return out;
 }

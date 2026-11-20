@@ -16,6 +16,7 @@
 #include "oracles/propagation_oracle.hpp"
 #include "oracles/route_solver.hpp"
 #include "oracles/ur_analytic_ik.hpp"
+#include "oracles/variable_couplings.hpp"
 #include "oracles/vamp_environment.hpp"
 #include "graph_timing_mpc.hpp"
 #include "graph_short_path_mpc.hpp"
@@ -641,6 +642,29 @@ void init_submodule_goc_mpc(py::module_& m) {
                 },
                 py::arg("graph"), py::arg("guess"), py::arg("x0"), py::arg("l1") = false, py::arg("min_max") = false,
                 py::arg("length_weight") = 0.0, py::arg("mip_gap") = 1e-4);
+        py::class_<VariableCoupling>(goc_mpc, "VariableCoupling")
+                .def_readonly("variables", &VariableCoupling::variables)
+                .def_readonly("objects", &VariableCoupling::objects)
+                .def_readonly("agents", &VariableCoupling::agents)
+                .def_readonly("nodes", &VariableCoupling::nodes)
+                .def_readonly("links", &VariableCoupling::links);
+        // The couplings among `nodes`' assignable variables, objects and fixed agents (variable_couplings.hpp).
+        goc_mpc.def(
+                "detect_variable_couplings",
+                [](GraphOfConstraints& graph, const std::vector<int>& nodes) {
+                        const SubgraphOfConstraints subgraph(&graph, nodes);
+                        return DetectVariableCouplings(graph, subgraph);
+                },
+                py::arg("graph"), py::arg("nodes"));
+        py::class_<CouplingOptions>(goc_mpc, "CouplingOptions")
+                .def(py::init<>())
+                .def_readwrite("variables", &CouplingOptions::variables)
+                .def_readwrite("objects", &CouplingOptions::objects)
+                .def_readwrite("agents", &CouplingOptions::agents)
+                .def_readwrite("nodes", &CouplingOptions::nodes)
+                .def_readwrite("feasible", &CouplingOptions::feasible)
+                .def_readwrite("infeasible_assignments", &CouplingOptions::infeasible_assignments)
+                .def_readwrite("assignments_tried", &CouplingOptions::assignments_tried);
         py::class_<InitialGuess>(goc_mpc, "InitialGuess")
                 .def(py::init<>())
                 .def_readwrite("success", &InitialGuess::success)
@@ -651,6 +675,7 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_readwrite("infeasible_assignments", &InitialGuess::infeasible_assignments)
                 .def_readwrite("candidates", &InitialGuess::candidates)
                 .def_readwrite("feasible", &InitialGuess::feasible)
+                .def_readwrite("couplings", &InitialGuess::couplings)
                 .def_readwrite("log", &InitialGuess::log)
                 .def_readwrite("violations", &InitialGuess::violations)
                 .def_readwrite("unresolved", &InitialGuess::unresolved)
@@ -716,11 +741,12 @@ void init_submodule_goc_mpc(py::module_& m) {
                 // local_agents: the agents solved by a local NLP (local_solver) when no
                 // full link pose is known for IK.
                 .def(py::init<std::map<int, std::shared_ptr<IkSolver>>, std::shared_ptr<CollisionChecker>, int, int,
-                              int, int, double, std::set<int>, LocalNLPSolver>(),
+                              int, int, double, std::set<int>, LocalNLPSolver, bool>(),
                      py::arg("ik_solvers"), py::arg("collision_checker") = nullptr, py::arg("max_assignments") = 64,
                      py::arg("samples") = 64, py::arg("propagations") = 1024, py::arg("threads") = 1,
                      py::arg("tolerance") = 1e-6, py::arg("local_agents") = std::set<int>{},
-                     py::arg("local_solver") = LocalNLPSolver::kProxQPLM, py::keep_alive<1, 2>(),
+                     py::arg("local_solver") = LocalNLPSolver::kProxQPLM, py::arg("per_coupling") = false,
+                     py::keep_alive<1, 2>(),
                      py::keep_alive<1, 3>())
                 .def_property_readonly("ik_solvers", &PropagationOracle::ik_solvers)
                 .def_property_readonly("collision_checker", &PropagationOracle::collision_checker)
@@ -729,7 +755,8 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_property_readonly("propagations", &PropagationOracle::propagations)
                 .def_property_readonly("threads", &PropagationOracle::threads)
                 .def_property_readonly("local_agents", &PropagationOracle::local_agents)
-                .def_property_readonly("local_solver", &PropagationOracle::local_solver);
+                .def_property_readonly("local_solver", &PropagationOracle::local_solver)
+                .def_property_readonly("per_coupling", &PropagationOracle::per_coupling);
         py::class_<UrDhParameters>(goc_mpc, "UrDhParameters")
                 .def(py::init([](double d1, double a2, double a3, double d4, double d5, double d6) {
                         return UrDhParameters{d1, a2, a3, d4, d5, d6};

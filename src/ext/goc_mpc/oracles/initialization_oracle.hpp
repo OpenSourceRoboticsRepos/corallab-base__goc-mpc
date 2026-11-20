@@ -68,6 +68,18 @@ struct AssignmentGuess {
 	std::vector<std::vector<int>> routes;
 };
 
+// One coupling's options (see variable_couplings.hpp): the guesses of the
+// assignments of its variables the oracle tried that violate nothing. An
+// option's X and routes cover only the coupling: its agents' columns at the
+// nodes they visit and its objects' columns.
+struct CouplingOptions {
+	std::vector<int> variables, objects, agents, nodes;
+	std::vector<AssignmentGuess> feasible;
+	// As InitialGuess::infeasible_assignments, over the coupling's variables.
+	std::vector<std::vector<std::pair<int, int>>> infeasible_assignments;
+	int assignments_tried = 0;
+};
+
 struct InitializationRequest {
 	const GraphOfConstraints* graph = nullptr;
 	// The remaining graph nodes the solve covers.
@@ -103,6 +115,9 @@ struct InitialGuess {
 	std::vector<CandidateSet> candidates;
 	// Every assignment the oracle tried whose guess violates nothing.
 	std::vector<AssignmentGuess> feasible;
+	// Per coupling, when the oracle solves couplings separately; empty
+	// otherwise.
+	std::vector<CouplingOptions> couplings;
 	// How each value was set, in order, for the returned assignment.
 	std::vector<std::string> log;
 	// Relations the guess violates, and constraints the oracle couldn't
