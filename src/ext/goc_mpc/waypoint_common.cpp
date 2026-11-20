@@ -25,15 +25,114 @@ bool RoutingPresolve::precedes(int a, int b) const {
 	return before[a - 1][b - 1];
 }
 
-bool RoutingPresolve::arc_allowed(int j, int a, int b) const {
-	if (a != depot && a != sink() && b != depot && b != sink() && precedes(b, a))
-		return false;
-	for (int sg_c = 0; sg_c < n_V; ++sg_c) {
-		const int c = ri(sg_c);
-		if (c != a && c != b && required_at[sg_c].contains(j) && precedes(a, c) && precedes(c, b))
-			return false;
+namespace {
+
+enum class Tri { kFalse, kTrue, kUnknown };
+
+Tri Negate(Tri v) { return v == Tri::kUnknown ? v : (v == Tri::kTrue ? Tri::kFalse : Tri::kTrue); }
+
+// A conditional ordering's condition, given that variables r and s have the
+// same agent and the binaries in `bins` their values; kUnknown where that
+// does not decide it.
+Tri EvaluateCondition(const drake::symbolic::Formula& f, const GraphOfConstraints& graph, int r, int s,
+		      const std::map<int, bool>& bins) {
+	using drake::symbolic::FormulaKind;
+	switch (f.get_kind()) {
+	case FormulaKind::True: return Tri::kTrue;
+	case FormulaKind::False: return Tri::kFalse;
+	case FormulaKind::Eq:
+	case FormulaKind::Neq: {
+		const Expression& lhs = drake::symbolic::get_lhs_expression(f);
+		const Expression& rhs = drake::symbolic::get_rhs_expression(f);
+		Tri eq = Tri::kUnknown;
+		if (drake::symbolic::is_variable(lhs) && drake::symbolic::is_variable(rhs)) {
+			const auto x = graph._sym_id_to_variable_id.find(drake::symbolic::get_variable(lhs).get_id());
+			const auto y = graph._sym_id_to_variable_id.find(drake::symbolic::get_variable(rhs).get_id());
+			if (x != graph._sym_id_to_variable_id.end() && y != graph._sym_id_to_variable_id.end() &&
+			    (x->second == y->second || std::minmax(x->second, y->second) == std::minmax(r, s)))
+				eq = Tri::kTrue;
+		}
+		for (const auto& [var_side, val_side] : {std::pair(lhs, rhs), std::pair(rhs, lhs)}) {
+			if (!drake::symbolic::is_variable(var_side) || !drake::symbolic::is_constant(val_side)) continue;
+			const auto b = graph._sym_id_to_binary_cond_id.find(drake::symbolic::get_variable(var_side).get_id());
+			if (b == graph._sym_id_to_binary_cond_id.end()) continue;
+			const auto it = bins.find(b->second);
+			if (it != bins.end()) eq = (it->second == (val_side.Evaluate() == 1.0)) ? Tri::kTrue : Tri::kFalse;
+		}
+		return f.get_kind() == FormulaKind::Eq ? eq : Negate(eq);
 	}
-	return true;
+	case FormulaKind::Not:
+		return Negate(EvaluateCondition(drake::symbolic::get_operand(f), graph, r, s, bins));
+	case FormulaKind::And:
+	case FormulaKind::Or: {
+		const bool is_and = f.get_kind() == FormulaKind::And;
+		bool unknown = false;
+		for (const auto& sub : drake::symbolic::get_operands(f)) {
+			const Tri v = EvaluateCondition(sub, graph, r, s, bins);
+			if (v == (is_and ? Tri::kFalse : Tri::kTrue)) return v;
+			if (v == Tri::kUnknown) unknown = true;
+		}
+		return unknown ? Tri::kUnknown : (is_and ? Tri::kTrue : Tri::kFalse);
+	}
+	default: return Tri::kUnknown;
+	}
+}
+
+// Above this many binaries, a pair's conditional orderings are not split
+// into branches: only those that hold whatever the binaries are count.
+constexpr int kMaxBranchBinaries = 4;
+
+}  // namespace
+
+bool RoutingPresolve::arc_allowed(int j, int a, int b) const {
+	auto owner = [&](int x) { return (x == depot || x == sink()) ? -1 : owner_var[x - 1]; };
+	const int r = owner(a), s = owner(b);
+	auto must_visit = [&](int sg_c) {
+		return required_at[sg_c].contains(j) || (r >= 0 && roles_at[sg_c].contains(r)) ||
+		       (s >= 0 && roles_at[sg_c].contains(s));
+	};
+	// Task nodes that task node sg must come no later than (forward) or no
+	// earlier than (!forward), over the hard orderings and the conditional
+	// orderings `extra`.
+	auto reach = [&](int sg, bool forward, const std::vector<int>& extra) {
+		std::vector<bool> out(n_V, false);
+		for (int y = 0; y < n_V; ++y) out[y] = forward ? before[sg][y] : before[y][sg];
+		for (bool grew = true; grew;) {
+			grew = false;
+			for (int k : extra) {
+				const int from = forward ? conditional[k].u : conditional[k].v;
+				const int to = forward ? conditional[k].v : conditional[k].u;
+				if ((from == sg || out[from]) && !out[to]) {
+					out[to] = true;
+					for (int y = 0; y < n_V; ++y)
+						if (forward ? before[to][y] : before[y][to]) out[y] = true;
+					grew = true;
+				}
+			}
+		}
+		return out;
+	};
+	auto pruned = [&](const std::vector<int>& extra) {
+		const bool a_task = a != depot && a != sink(), b_task = b != depot && b != sink();
+		const std::vector<bool> after_a = a_task ? reach(a - 1, true, extra) : std::vector<bool>(n_V, a == depot);
+		const std::vector<bool> before_b =
+			b_task ? reach(b - 1, false, extra) : std::vector<bool>(n_V, b == sink());
+		if (a_task && b_task && reach(b - 1, true, extra)[a - 1]) return true;
+		for (int sg_c = 0; sg_c < n_V; ++sg_c) {
+			const int c = ri(sg_c);
+			if (c != a && c != b && after_a[sg_c] && before_b[sg_c] && must_visit(sg_c)) return true;
+		}
+		return false;
+	};
+	if (r >= 0 && s >= 0 && r != s) {
+		const auto it = branches.find(std::minmax(r, s));
+		if (it != branches.end()) {
+			for (const auto& extra : it->second)
+				if (!pruned(extra)) return true;
+			return false;
+		}
+	}
+	return !pruned({});
 }
 
 RoutingPresolve BuildRoutingPresolve(const GraphOfConstraints& graph,
@@ -95,6 +194,49 @@ RoutingPresolve BuildRoutingPresolve(const GraphOfConstraints& graph,
 			if (before[u][k])
 				for (int v = 0; v < n_V; ++v)
 					if (before[k][v]) before[u][v] = true;
+
+	p.owner_var.assign(n_V, -1);
+	std::set<int> owners;
+	for (int sg = 0; sg < n_V; ++sg)
+		if (required_at[sg].empty() && roles_at[sg].size() == 1)
+			owners.insert(p.owner_var[sg] = *roles_at[sg].begin());
+	for (const auto& [uv, formula] : graph._conditional_ordering_map) {
+		const int sg_u = subgraph.subgraph_id(uv.first), sg_v = subgraph.subgraph_id(uv.second);
+		if (sg_u >= 0 && sg_v >= 0 && sg_u != sg_v) p.conditional.push_back({sg_u, sg_v, formula});
+	}
+	for (auto r = owners.begin(); r != owners.end(); ++r)
+		for (auto s = std::next(r); s != owners.end(); ++s) {
+			std::vector<int> candidates;
+			std::set<int> binaries;
+			for (int k = 0; k < static_cast<int>(p.conditional.size()); ++k) {
+				// Only conditions on these two variables' assignments.
+				const auto free_vars = p.conditional[k].cond.GetFreeVariables();
+				if (std::any_of(free_vars.begin(), free_vars.end(), [&](const drake::symbolic::Variable& v) {
+					    const auto it = graph._sym_id_to_variable_id.find(v.get_id());
+					    return it != graph._sym_id_to_variable_id.end() && it->second != *r && it->second != *s;
+				    }) ||
+				    EvaluateCondition(p.conditional[k].cond, graph, *r, *s, {}) == Tri::kFalse)
+					continue;
+				candidates.push_back(k);
+				for (const auto& v : p.conditional[k].cond.GetFreeVariables()) {
+					const auto b = graph._sym_id_to_binary_cond_id.find(v.get_id());
+					if (b != graph._sym_id_to_binary_cond_id.end()) binaries.insert(b->second);
+				}
+			}
+			if (candidates.empty()) continue;
+			const std::vector<int> bin(binaries.begin(), binaries.end());
+			const int n_b = static_cast<int>(bin.size()) <= kMaxBranchBinaries ? static_cast<int>(bin.size()) : 0;
+			auto& list = p.branches[{*r, *s}];
+			for (int mask = 0; mask < (1 << n_b); ++mask) {
+				std::map<int, bool> values;
+				for (int i = 0; i < n_b; ++i) values[bin[i]] = (mask >> i) & 1;
+				std::vector<int> hold;
+				for (int k : candidates)
+					if (EvaluateCondition(p.conditional[k].cond, graph, *r, *s, values) == Tri::kTrue)
+						hold.push_back(k);
+				list.push_back(std::move(hold));
+			}
+		}
 	return p;
 }
 

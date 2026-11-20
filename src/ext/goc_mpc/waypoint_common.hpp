@@ -43,6 +43,20 @@ struct RoutingPresolve {
 	// before[u][v]: u must come no later than v (transitive closure of the
 	// hard orderings over the remaining task nodes).
 	std::vector<std::vector<bool>> before;
+	// owner_var[sg]: the one assignable variable whose agent alone visits
+	// the node (no required agent, a single role), else -1.
+	std::vector<int> owner_var;
+	// Conditional orderings between remaining task nodes (subgraph ids).
+	struct ConditionalOrdering {
+		int u, v;
+		drake::symbolic::Formula cond;
+	};
+	std::vector<ConditionalOrdering> conditional;
+	// For two variables assigned the same agent, keyed (r, s) with r < s:
+	// the conditional orderings that then hold, one list (indices into
+	// `conditional`) per assignment of the binaries their conditions
+	// depend on.
+	std::map<std::pair<int, int>, std::vector<std::vector<int>>> branches;
 
 	static constexpr int depot = 0;
 	int sink() const { return n_V + 1; }
@@ -51,11 +65,16 @@ struct RoutingPresolve {
 	// Routing indices: depot before everything, sink after everything.
 	bool precedes(int a, int b) const;
 
-	// Arc pruning: arcs no optimal route needs, given the hard orderings.
+	// Arc pruning: arcs no optimal route needs, given the orderings.
 	// Agent j's arc a -> b (routing indices) is pruned if
 	//   - b must come before a, or
 	//   - some node c that j must visit has to come between them (a before
-	//     c before b).
+	//     c before b). j must visit c if c requires j, or if one of c's
+	//     roles is a's or b's owner_var: taking the arc, j is that
+	//     variable's agent.
+	// When a and b have different owner variables, j is the agent of both,
+	// which can make conditional orderings hold (`branches`); the arc is
+	// then pruned if it is pruned under every branch's orderings.
 	// Sound: with the orderings non-strict (t(u) <= t(v)), a route can only
 	// take such an arc at equal times, over zero-length arcs, i.e. between
 	// waypoints equal in every distance-measured block; visiting those in
