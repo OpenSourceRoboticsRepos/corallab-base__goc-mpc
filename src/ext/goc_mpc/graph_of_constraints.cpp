@@ -135,19 +135,22 @@ GraphOfConstraints::GraphOfConstraints(
 	_var_agent_q_u = PlaceholderVarFamily<int>(&_var_widths, [](const int& v) { return fmt::format("var_{}_agent_q_u", v); });
 	_var_agent_q_v = PlaceholderVarFamily<int>(&_var_widths, [](const int& v) { return fmt::format("var_{}_agent_q_v", v); });
 
+	// Rotation blocks get their own box, whatever the state bounds. The row is
+	// every agent's blocks, then every object's. An object's has a margin: a
+	// stationary one is pinned to x0, whose entries can round to just over 1.
 	int offset = 0;
-	for (int ag = 0; ag < num_agents; ++ag) {
-		for (const auto& b : _robot_specs[ag]) {
+	auto box_rotations = [&](const CubicConfigurationSpline::Spec& spec, double limit) {
+		for (const auto& b : spec) {
 			if (b.type == CubicConfigurationSpline::Block::Type::SO3Quat ||
 			    b.type == CubicConfigurationSpline::Block::Type::SO3Mat) {
-				for (int j = offset; j < offset + b.size; ++j) {
-					_global_x_lb(j) = -1;
-					_global_x_ub(j) = 1;
-				}
+				_global_x_lb.segment(offset, b.size).setConstant(-limit);
+				_global_x_ub.segment(offset, b.size).setConstant(limit);
 			}
 			offset += b.size;
 		}
-	}
+	};
+	for (const auto& spec : _robot_specs) box_rotations(spec, 1.0);
+	for (const auto& spec : _object_specs) box_rotations(spec, 1.0 + 1e-3);
 }
 
 // add variable
