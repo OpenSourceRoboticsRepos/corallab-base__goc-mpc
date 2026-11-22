@@ -175,8 +175,11 @@ struct HoldDeclaration {
 	// rigid carry, the held point keeps its offset in the END-EFFECTOR'S OWN
 	// frame (`R_ee^T (point - p_ee)` equal at both nodes), so the carry
 	// survives the holder turning between pick-up and release. Nonlinear in
-	// the holder's configuration: honoured by the evolutionary waypoint
-	// solver (spec.py's _resolve_holds), rejected by MILP.
+	// the holder's configuration in general: honoured by the evolutionary
+	// waypoint solver (spec.py's _resolve_holds; position only), rejected by
+	// GCS. MILP (enforce_rigidity) carries the full SE(3) pose, only where
+	// that's linear -- u has passed, holder and object are [R(3), SO3Mat] --
+	// and raises otherwise, or if the solved orientation isn't a rotation.
 	bool rigid = false;
 };
 

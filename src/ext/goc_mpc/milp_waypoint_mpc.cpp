@@ -682,6 +682,160 @@ static void AddHoldRigidityAssignableGated(
 	}
 }
 
+// Rigid holds (HoldDeclaration.rigid). With both poses as [R(3), SO3Mat] and
+// the grasp C = T_holder^-1 T_object constant, the carry
+//   p_obj = p + R C_p,    R_obj = R C_R
+// is linear in the holder's pose (p, R) and the object's.
+struct RigidGrasp {
+	Eigen::Vector3d p;
+	Eigen::Matrix3d R;
+};
+
+static Eigen::Matrix3d RotationAt(const Eigen::VectorXd& row, int pose_start) {
+	Eigen::Matrix3d R;
+	for (int i = 0; i < 3; ++i)
+		for (int k = 0; k < 3; ++k)
+			R(i, k) = row(pose_start + 3 + 3 * i + k);
+	return R;
+}
+
+static bool IsRotation(const Eigen::Matrix3d& R, double tol) {
+	return (R.transpose() * R - Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff() <= tol &&
+	       R.determinant() > 0.0;
+}
+
+static bool StartsWithRotMatPose(const CubicConfigurationSpline::Spec& spec) {
+	using Type = CubicConfigurationSpline::Block::Type;
+	return spec.size() >= 2 && spec[0].type == Type::R && spec[0].size == 3 && spec[1].type == Type::SO3Mat;
+}
+
+// The agents that may be the hold's holder.
+static std::vector<int> PossibleHolders(const GraphOfConstraints& graph, const HoldDeclaration& hold) {
+	if (hold.robot_ag.has_value()) return {*hold.robot_ag};
+	const int var = *hold.var_id;
+	if (graph.committed_assignments.contains(var)) return {graph.committed_assignments.at(var)};
+	const auto it = graph.var_candidates.find(var);
+	std::vector<int> holders;
+	for (int j = 0; j < graph.num_agents; ++j)
+		if (it == graph.var_candidates.end() || it->second.contains(j)) holders.push_back(j);
+	return holders;
+}
+
+static RigidGrasp GraspFromX0(const GraphOfConstraints& graph, int hold_id, int agent, int obj,
+			      const Eigen::VectorXd& x0) {
+	auto fail = [&](const std::string& why) {
+		throw std::runtime_error(fmt::format("MILPWaypointMPC: rigid hold {}: {}", hold_id, why));
+	};
+	if (graph.workspace_dim != 3) fail("needs workspace_dim == 3");
+	if (!StartsWithRotMatPose(graph._robot_specs.at(agent)))
+		fail(fmt::format("is linear only for a holder whose configuration starts [R(3), SO3Mat], "
+				 "and agent {}'s doesn't", agent));
+	if (!StartsWithRotMatPose(graph._object_specs.at(obj)))
+		fail(fmt::format("is linear only for an object whose configuration starts [R(3), SO3Mat], "
+				 "and object {}'s doesn't", obj));
+	if (graph.robot_fk_registry.contains({agent, "ee"}))
+		fail(fmt::format("agent {} has a registered \"ee\" FK, and the linear carry holds only when "
+				 "the end effector's pose is the agent's configuration itself", agent));
+
+	const int h = graph.agent_col_offset(agent), o = graph.object_col_offset(obj);
+	const Eigen::Matrix3d R_h = RotationAt(x0, h), R_o = RotationAt(x0, o);
+	constexpr double tol = 1e-4;
+	if (!IsRotation(R_h, tol)) fail(fmt::format("agent {}'s orientation in x0 is not a rotation matrix", agent));
+	if (!IsRotation(R_o, tol)) fail(fmt::format("object {}'s orientation in x0 is not a rotation matrix", obj));
+	return {R_h.transpose() * (x0.segment<3>(o) - x0.segment<3>(h)), R_h.transpose() * R_o};
+}
+
+// T_object == T_holder C at one node, enforced when every gate is 1.
+static void AddRigidCarry(MathematicalProgram& prog,
+			  const GraphOfConstraints& graph,
+			  const MatrixXDecisionVariable& W, int sg,
+			  int agent, int obj, const RigidGrasp& C,
+			  const std::vector<Expression>& gates,
+			  const std::string& desc) {
+	const double kInf = std::numeric_limits<double>::infinity();
+	const int h = graph.agent_col_offset(agent), o = graph.object_col_offset(obj);
+	auto max_abs = [&](int col) {
+		return std::max(std::abs(graph._global_x_lb(col)), std::abs(graph._global_x_ub(col)));
+	};
+	Expression unmet;
+	for (const Expression& gate : gates) unmet += 1.0 - gate;
+
+	// Pose entries c: position, then the rotation row-major.
+	for (int c = 0; c < 12; ++c) {
+		const bool position = c < 3;
+		const int row = position ? c : (c - 3) / 3;
+		Expression residual = Expression(W(sg, o + c));
+		double M = max_abs(o + c);
+		if (position) {
+			residual -= W(sg, h + c);
+			M += max_abs(h + c);
+		}
+		for (int k = 0; k < 3; ++k) {
+			const int col = h + 3 + 3 * row + k;
+			const double coeff = position ? C.p(k) : C.R(k, (c - 3) % 3);
+			residual -= coeff * W(sg, col);
+			M += std::abs(coeff) * max_abs(col);
+		}
+		if (gates.empty()) {
+			prog.AddLinearEqualityConstraint(residual, 0.0).evaluator()->set_description(desc);
+		} else {
+			prog.AddLinearConstraint(residual - M * unmet, -kInf, 0.0).evaluator()->set_description(desc);
+			prog.AddLinearConstraint(residual + M * unmet, 0.0, kInf).evaluator()->set_description(desc);
+		}
+	}
+}
+
+// Nothing in the program keeps an SO3Mat block on SO(3), and the linear carry
+// is a rigid one only where the holder's is: at the release, and at each node
+// scheduled during the hold that the holder visits or that constrains the
+// held object.
+static void CheckRigidCarryRotations(const GraphOfConstraints& graph,
+				     const GraphWaypointProblem& problem,
+				     const std::vector<int>& remaining_vertices,
+				     const drake::solvers::MathematicalProgramResult& result) {
+	const SubgraphOfConstraints& subgraph = *problem.subgraph;
+	const int n_N = problem.n_N;
+	std::optional<RoutingPresolve> presolve;
+
+	for (const auto& [hold_id, hold] : subgraph.get_subgraph_hold_ops()) {
+		const int sg_v = subgraph.subgraph_id(hold.v_node);
+		if (!hold.rigid || sg_v < 0) continue;
+		if (!presolve) presolve = BuildRoutingPresolve(graph, subgraph);
+
+		for (int j : PossibleHolders(graph, hold)) {
+			if (hold.var_id.has_value() &&
+			    result.GetSolution(problem.Assignments(subgraph.subgraph_variable_id(*hold.var_id), j)) < 0.5)
+				continue;
+			for (int node : remaining_vertices) {
+				const int sg = subgraph.subgraph_id(node);
+				if (sg != sg_v) {
+					if (presolve->before[sg_v][sg] ||
+					    result.GetSolution(problem.t(sg + 1)) > result.GetSolution(problem.t(sg_v + 1)) + 1e-6)
+						continue;
+					double visits = 0.0;
+					for (int a = 0; a < n_N; ++a)
+						visits += result.GetSolution(problem.Z(j * n_N * n_N + a * n_N + sg + 1));
+					bool relevant = visits > 0.5;
+					if (!relevant) {
+						const Eigen::VectorXi used = graph.constrained_columns(node);
+						for (int obj : hold.held_point_ids)
+							relevant |= used.segment(graph.object_col_offset(obj),
+										 graph.object_ambient_dim(obj)).any();
+					}
+					if (!relevant) continue;
+				}
+				const Eigen::VectorXd row = result.GetSolution(problem.W.row(sg).transpose());
+				if (!IsRotation(RotationAt(row, graph.agent_col_offset(j)), 1e-3))
+					throw std::runtime_error(fmt::format(
+						"MILPWaypointMPC: rigid hold {}: agent {}'s solved orientation at node {} is "
+						"not a rotation matrix. A linear program can't enforce SO(3), so the "
+						"constraints must fully determine the orientation there (the held "
+						"object's or the holder's).", hold_id, j, node));
+			}
+		}
+	}
+}
+
 GraphWaypointProblem BuildGraphWaypointProblem(
 	GraphOfConstraints* graph,
 	std::shared_ptr<std::vector<CubicConfigurationSpline>> splines,
@@ -1055,23 +1209,41 @@ GraphWaypointProblem BuildGraphWaypointProblem(
 		// 14a: rigidity — the held point's pose relative to the holding
 		// end-effector must stay fixed from pick-up to put-down.
 		for (const auto& [hold_id, hold] : subgraph.get_subgraph_hold_ops()) {
-			// A rigid carry (HoldDeclaration.rigid) constrains the held
-			// point's offset in the end-effector's OWN frame, which is
-			// nonlinear in the holder's configuration -- 14a below is the
-			// linear translation-only form. Raise rather than silently
-			// enforce the weaker relation.
-			if (hold.rigid) {
-				throw std::runtime_error(
-					"MILPWaypointMPC: hold " + std::to_string(hold_id) +
-					" was declared rigid=True (offset fixed in the end-effector's own "
-					"frame); that relation is nonlinear -- use the evolutionary "
-					"waypoint solver, or declare the hold translation-only.");
-			}
 			const bool is_static = hold.robot_ag.has_value();
 
 			const int sg_v14 = subgraph.subgraph_id(hold.v_node);
 			if (sg_v14 < 0) continue;  // target not yet in this horizon
 			const int sg_u14 = subgraph.subgraph_id(hold.u_node);
+
+			if (hold.rigid) {
+				if (sg_u14 >= 0)
+					throw std::runtime_error(fmt::format(
+						"MILPWaypointMPC: rigid hold {}: its pick-up node {} hasn't passed, so the "
+						"grasp transform is still a decision and the carry bilinear. Until then, "
+						"use the evolutionary waypoint solver, or constrain a known grasp "
+						"transform at both nodes without rigid=True.", hold_id, hold.u_node));
+
+				const std::vector<int> holders = PossibleHolders(*graph, hold);
+				for (int j : holders) {
+					std::vector<Expression> gates;
+					if (holders.size() > 1)
+						gates.emplace_back(GetARowForVar(subgraph, Assignments, *hold.var_id)(j));
+					for (int obj : hold.held_point_ids) {
+						const RigidGrasp C = GraspFromX0(*graph, hold_id, j, obj, x0);
+						AddRigidCarry(prog, *graph, W, sg_v14, j, obj, C, gates,
+							      fmt::format("rigid hold {} release {}", hold_id, obj));
+						for (int sg_w = 0; sg_w < n_V; ++sg_w) {
+							if (sg_w == sg_v14 || presolve.before[sg_v14][sg_w]) continue;
+							std::vector<Expression> interior_gates = gates;
+							interior_gates.emplace_back(GetOrAddBetweennessIndicator(
+								prog, t_var, depot_idx, ri(sg_w), ri(sg_v14), M_time, betweenness_cache));
+							AddRigidCarry(prog, *graph, W, sg_w, j, obj, C, interior_gates,
+								      fmt::format("rigid hold {} interior {}", hold_id, obj));
+						}
+					}
+				}
+				continue;
+			}
 
 			HoldSpec static_spec;
 			AssignableHoldSpec assignable_spec;
@@ -1297,6 +1469,8 @@ bool MILPWaypointMPC::SolveWith(
 		PrintSolverReport(*problem.prog, result, 1e-6);
 		return false;
 	}
+
+	if (_enforce_rigidity) CheckRigidCarryRotations(*_graph, problem, remaining_vertices, result);
 
 	_last_solve_time = _timer.Tick();
 

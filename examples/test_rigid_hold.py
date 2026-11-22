@@ -9,7 +9,7 @@ it down at (2, 2) after turning 90 degrees:
   * rigid=False is satisfied by the point at (3, 2)  (same world offset).
 Checked on both compiled forms of the relation: the residual (what the
 solver drives to zero) and the auto-derived carry projection (what it pins
-the released object's column to). MILP must refuse a rigid hold.
+the released object's column to). MILP must refuse this rigid hold (pick-up not passed).
 
 Run: python examples/test_rigid_hold.py
 """
@@ -100,7 +100,7 @@ def test_rigid_vs_translation():
 
 def test_milp_rejects_rigid():
     g, nodes = build(True)
-    milp = MILPWaypointMPC(g, [CubicConfigurationSpline(ROBOT_SPEC)])
+    milp = MILPWaypointMPC(g, [CubicConfigurationSpline(ROBOT_SPEC)], enforce_rigidity=True)
     try:
         milp.solve(list(nodes), X0)
     except RuntimeError as e:
