@@ -8,12 +8,14 @@
 #include <vector>
 
 #include "initialization_oracle.hpp"
+#include "route_instance.hpp"
 
 struct GraphOfConstraints;
 
-// Routes over an initialization oracle's configurations, as a MILP.
+// Routes over an initialization oracle's configurations, with CP-SAT or a
+// MILP (RouteSolverOptions::backend).
 //
-// The MILP chooses options: with per-coupling options (guess.couplings),
+// The solve chooses options: with per-coupling options (guess.couplings),
 // one feasible assignment of each coupling's variables (a selector binary
 // per option, one chosen per coupling), so any combination of the
 // couplings' options; otherwise one of the whole feasible assignments
@@ -31,8 +33,14 @@ struct GraphOfConstraints;
 // (add_edge_min_tau_constraint) after t(u). Each agent's route costs the sum
 // of its arcs' costs (arcs into the sink cost nothing); the objective is the
 // sum over agents, or with min_max the makespan (the sink's timestamp, waits
-// included) plus length_weight times the sum. Solved with Drake's best
-// available MILP solver (Gurobi when licensed).
+// included) plus length_weight times the sum.
+//
+// CP-SAT (route_solver_cpsat.cpp) takes the problem as a RouteInstance: a
+// circuit per agent, times in integer ticks of the minimum step, reified
+// orderings; its node times are then each node's earliest under the chosen
+// routes. The MILP (Drake's best available solver, Gurobi when licensed)
+// uses big-M time rows with same-agent path rows and per-agent makespan rows
+// as valid inequalities.
 struct RouteSolution {
 	bool success = false;
 	std::string solver;
@@ -53,7 +61,7 @@ struct RouteSolution {
 	double makespan = 0.0;
 	// The objective's value.
 	double objective = 0.0;
-	// Arc binaries in the MILP (one priced cost each).
+	// Arcs in the routing (one priced cost each).
 	int arcs = 0;
 	double time = 0.0;
 	std::vector<std::string> log;
@@ -65,8 +73,11 @@ using ArcCost = std::function<Eigen::VectorXd(int agent, const Eigen::MatrixXd& 
 // The L2 (or, with l1, L1) distance between configurations.
 ArcCost DistanceArcCost(bool l1 = false);
 
-// x0: the current state (graph layout), the routes' start. mip_gap:
-// relative gap at which the MILP stops.
+// x0: the current state (graph layout), the routes' start. previous: an
+// earlier solution, the start (CP-SAT hints, the MILP's MIP start) where it
+// still applies: per group, the option agreeing with its assignment, and per
+// agent, its route through the nodes still to visit when those are exactly
+// the nodes that option has it visit and every arc of it remains.
 RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& guess, const Eigen::VectorXd& x0,
 			  const ArcCost& arc_cost = DistanceArcCost(), bool min_max = false, double length_weight = 0.0,
-			  double mip_gap = 1e-4);
+			  const RouteSolverOptions& options = {}, const RouteSolution* previous = nullptr);

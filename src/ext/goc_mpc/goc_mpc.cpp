@@ -624,6 +624,23 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_readwrite("assignments", &AssignmentGuess::assignments)
                 .def_readwrite("X", &AssignmentGuess::X)
                 .def_readwrite("routes", &AssignmentGuess::routes);
+        py::enum_<RouteBackend>(goc_mpc, "RouteBackend")
+                .value("kCpSat", RouteBackend::kCpSat)
+                .value("kMilp", RouteBackend::kMilp);
+        // How SolveRoutes solves the routing (route_instance.hpp).
+        py::class_<RouteSolverOptions>(goc_mpc, "RouteSolverOptions")
+                .def(py::init([](RouteBackend backend, double gap, double time_limit, int workers, bool deterministic,
+                                 int seed) {
+                             return RouteSolverOptions{backend, gap, time_limit, workers, deterministic, seed};
+                     }),
+                     py::arg("backend") = RouteBackend::kCpSat, py::arg("gap") = 1e-4, py::arg("time_limit") = 1e9,
+                     py::arg("workers") = 8, py::arg("deterministic") = false, py::arg("seed") = 0)
+                .def_readwrite("backend", &RouteSolverOptions::backend)
+                .def_readwrite("gap", &RouteSolverOptions::gap)
+                .def_readwrite("time_limit", &RouteSolverOptions::time_limit)
+                .def_readwrite("workers", &RouteSolverOptions::workers)
+                .def_readwrite("deterministic", &RouteSolverOptions::deterministic)
+                .def_readwrite("seed", &RouteSolverOptions::seed);
         py::class_<RouteSolution>(goc_mpc, "RouteSolution")
                 .def(py::init<>())
                 .def_readonly("success", &RouteSolution::success)
@@ -645,11 +662,14 @@ void init_submodule_goc_mpc(py::module_& m) {
         goc_mpc.def(
                 "solve_routes",
                 [](const GraphOfConstraints& graph, const InitialGuess& guess, const Eigen::VectorXd& x0, bool l1,
-                   bool min_max, double length_weight, double mip_gap) {
-                        return SolveRoutes(graph, guess, x0, DistanceArcCost(l1), min_max, length_weight, mip_gap);
+                   bool min_max, double length_weight, const RouteSolverOptions& route_solver,
+                   const RouteSolution* previous) {
+                        return SolveRoutes(graph, guess, x0, DistanceArcCost(l1), min_max, length_weight, route_solver,
+                                           previous);
                 },
                 py::arg("graph"), py::arg("guess"), py::arg("x0"), py::arg("l1") = false, py::arg("min_max") = false,
-                py::arg("length_weight") = 0.0, py::arg("mip_gap") = 1e-4);
+                py::arg("length_weight") = 0.0, py::arg("route_solver") = RouteSolverOptions(),
+                py::arg("previous") = nullptr);
         py::class_<VariableCoupling>(goc_mpc, "VariableCoupling")
                 .def_readonly("variables", &VariableCoupling::variables)
                 .def_readonly("objects", &VariableCoupling::objects)
@@ -845,13 +865,13 @@ void init_submodule_goc_mpc(py::module_& m) {
         py::class_<VRPWaypointMPC, GraphWaypointMPC, std::shared_ptr<VRPWaypointMPC>>(goc_mpc, "VRPWaypointMPC")
                 .def(py::init<GraphOfConstraints&, std::vector<CubicConfigurationSpline>,
                               std::shared_ptr<InitializationOracle>, WaypointObjective,
-                              std::vector<std::shared_ptr<ArcTravelTimeModel>>, double, double>(),
+                              std::vector<std::shared_ptr<ArcTravelTimeModel>>, double, RouteSolverOptions>(),
                      py::keep_alive<1, 2>(),
                      // Keeps a Python-subclassed oracle and the models' list alive.
                      py::keep_alive<1, 4>(), py::keep_alive<1, 6>(), py::arg("graph"), py::arg("splines"),
                      py::arg("initialization_oracle"), py::arg("objective") = WaypointObjective::kAvgL2,
                      py::arg("travel_time_models") = std::vector<std::shared_ptr<ArcTravelTimeModel>>{},
-                     py::arg("length_weight") = 0.0, py::arg("mip_gap") = 1e-4)
+                     py::arg("length_weight") = 0.0, py::arg("route_solver") = RouteSolverOptions())
                 // Per agent: graph node ids visited, in order.
                 .def("view_routes", &VRPWaypointMPC::view_routes)
                 // The last solve's oracle guess and routing solution (None before any).

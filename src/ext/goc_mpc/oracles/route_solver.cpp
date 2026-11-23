@@ -27,10 +27,152 @@ ArcCost DistanceArcCost(bool l1) {
 	};
 }
 
+namespace {
+
+constexpr double kInf = std::numeric_limits<double>::infinity();
+constexpr double kMinStep = 1e-3;
+
+// One selectable option: a feasible assignment of a group (a coupling's, or
+// with no couplings the whole graph's).
+struct Option {
+	int group;
+	const AssignmentGuess* guess;
+	const std::vector<int>* objects;  // null: the option covers every column
+};
+
+// An ordering guard as a RouteGuard over the subgraph's variable rows.
+RouteGuard TranslateGuard(const drake::symbolic::Formula& f, const GraphOfConstraints& graph,
+			  const SubgraphOfConstraints& subgraph) {
+	using drake::symbolic::FormulaKind;
+	RouteGuard g;
+	switch (f.get_kind()) {
+	case FormulaKind::Eq: {
+		const Expression& lhs = drake::symbolic::get_lhs_expression(f);
+		const Expression& rhs = drake::symbolic::get_rhs_expression(f);
+		auto var_of = [&](const Expression& e) -> int {
+			if (!drake::symbolic::is_variable(e)) return -1;
+			const auto it = graph._sym_id_to_variable_id.find(drake::symbolic::get_variable(e).get_id());
+			return it == graph._sym_id_to_variable_id.end() ? -1 : it->second;
+		};
+		if (const int r0 = var_of(lhs), r1 = var_of(rhs); r0 >= 0 && r1 >= 0) {
+			g.kind = RouteGuard::Kind::kSameAgent;
+			g.a = subgraph.subgraph_variable_id(r0);
+			g.b = subgraph.subgraph_variable_id(r1);
+			if (g.a < 0 || g.b < 0)
+				throw std::invalid_argument("SolveRoutes: an ordering's condition names a variable not in the solve");
+			return g;
+		}
+		for (const auto& [var_expr, val_expr] : {std::pair{lhs, rhs}, std::pair{rhs, lhs}}) {
+			if (!drake::symbolic::is_variable(var_expr)) continue;
+			const auto it = graph._sym_id_to_binary_cond_id.find(drake::symbolic::get_variable(var_expr).get_id());
+			if (it == graph._sym_id_to_binary_cond_id.end()) continue;
+			g.kind = RouteGuard::Kind::kBinary;
+			g.a = it->second;
+			g.value = val_expr.Evaluate() == 1.0;
+			return g;
+		}
+		throw std::runtime_error("Unsupported Eq atom in conditional edge formula");
+	}
+	case FormulaKind::And:
+	case FormulaKind::Or:
+		g.kind = f.get_kind() == FormulaKind::And ? RouteGuard::Kind::kAnd : RouteGuard::Kind::kOr;
+		for (const auto& sub : drake::symbolic::get_operands(f)) g.operands.push_back(TranslateGuard(sub, graph, subgraph));
+		return g;
+	case FormulaKind::Not:
+		g.kind = RouteGuard::Kind::kNot;
+		g.operands.push_back(TranslateGuard(drake::symbolic::get_operand(f), graph, subgraph));
+		return g;
+	default:
+		throw std::runtime_error("Unsupported FormulaKind in conditional edge ordering");
+	}
+}
+
+// Whether every assignable variable `f` names is in the solve.
+bool Resolvable(const drake::symbolic::Formula& f, const GraphOfConstraints& graph,
+		const SubgraphOfConstraints& subgraph) {
+	for (const auto& sym : f.GetFreeVariables()) {
+		const auto it = graph._sym_id_to_variable_id.find(sym.get_id());
+		if (it != graph._sym_id_to_variable_id.end() && subgraph.subgraph_variable_id(it->second) < 0) return false;
+	}
+	return true;
+}
+
+// The start `previous` gives, where it still applies (route_solver.hpp).
+std::optional<RouteStart> StartFrom(const RouteSolution& previous, const RouteInstance& in,
+				    const std::vector<Option>& choices, const SubgraphOfConstraints& subgraph,
+				    std::vector<std::string>& log) {
+	RouteStart start;
+	start.options.assign(in.n_groups, -1);
+	for (size_t f = 0; f < choices.size(); ++f) {
+		int& g = start.options[choices[f].group];
+		if (g >= 0) continue;
+		bool agrees = true;
+		for (const auto& [var, j] : choices[f].guess->assignments) {
+			const auto it = previous.assignments.find(var);
+			agrees = agrees && (it == previous.assignments.end() || it->second == j);
+		}
+		if (agrees) g = static_cast<int>(f);
+	}
+	if (!std::all_of(start.options.begin(), start.options.end(), [](int f) { return f >= 0; })) {
+		log.push_back("start: the previous assignment matches no option of some group");
+		return std::nullopt;
+	}
+	const int sink = in.n_routing - 1;
+	start.routes.assign(in.n_agents, {});
+	for (int j = 0; j < in.n_agents; ++j) {
+		std::set<int> visit;
+		for (int f : start.options)
+			for (int ri : in.option_visits[f][j]) visit.insert(ri);
+		std::vector<int> seq{0};
+		if (j < static_cast<int>(previous.routes.size()))
+			for (int node : previous.routes[j]) {
+				const int sg = subgraph.subgraph_id(node);
+				if (sg >= 0 && visit.contains(sg + 1)) seq.push_back(sg + 1);
+			}
+		if (seq.size() != visit.size() + 1) continue;
+		seq.push_back(sink);
+		std::set<std::pair<int, int>> have;
+		for (const RouteArc& arc : in.arcs[j]) have.insert({arc.a, arc.b});
+		bool ok = true;
+		for (size_t i = 0; ok && i + 1 < seq.size(); ++i) ok = have.contains({seq[i], seq[i + 1]});
+		if (ok) start.routes[j] = std::move(seq);
+	}
+	return start;
+}
+
+void WriteInstance(const char* path, const RouteInstance& in) {
+	std::FILE* fp = std::fopen(path, "w");
+	if (fp == nullptr) throw std::runtime_error(fmt::format("SolveRoutes: can't write {}", path));
+	std::vector<int> nodes(in.node_of.begin() + 1, in.node_of.end() - 1);
+	fmt::print(fp, "{{\"n_agents\": {}, \"n_routing\": {}, \"min_step\": {}, \"node_of\": [{}], \"dwell\": [{}],\n",
+		   in.n_agents, in.n_routing, in.min_step, fmt::join(nodes, ", "), fmt::join(in.dwell, ", "));
+	fmt::print(fp, " \"options\": [\n");
+	const int F = static_cast<int>(in.option_group.size());
+	for (int f = 0; f < F; ++f) {
+		std::vector<std::string> asg, vis;
+		for (const auto& [var, row] : in.var_row)
+			for (const auto& [r, j] : in.option_assignments[f])
+				if (r == row) asg.push_back(fmt::format("\"{}\": {}", var, j));
+		for (int j = 0; j < in.n_agents; ++j) vis.push_back(fmt::format("[{}]", fmt::join(in.option_visits[f][j], ", ")));
+		fmt::print(fp, "  {{\"group\": {}, \"assignments\": {{{}}}, \"visits\": [{}]}}{}\n", in.option_group[f],
+			   fmt::join(asg, ", "), fmt::join(vis, ", "), f + 1 < F ? "," : "");
+	}
+	fmt::print(fp, " ],\n \"arcs\": [\n");
+	for (int j = 0; j < in.n_agents; ++j) {
+		std::vector<std::string> a;
+		for (const RouteArc& arc : in.arcs[j]) a.push_back(fmt::format("[{}, {}, {}]", arc.a, arc.b, arc.length));
+		fmt::print(fp, "  [{}]{}\n", fmt::join(a, ", "), j + 1 < in.n_agents ? "," : "");
+	}
+	fmt::print(fp, " ]}}\n");
+	std::fclose(fp);
+}
+
+}  // namespace
+
 RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& guess, const Eigen::VectorXd& x0,
-			  const ArcCost& arc_cost, bool min_max, double length_weight, double mip_gap) {
+			  const ArcCost& arc_cost, bool min_max, double length_weight, const RouteSolverOptions& options,
+			  const RouteSolution* previous) {
 	const auto t0 = std::chrono::steady_clock::now();
-	constexpr double kInf = std::numeric_limits<double>::infinity();
 	if (x0.size() != graph.total_dim)
 		throw std::invalid_argument(fmt::format("SolveRoutes: x0 has {} entries, the graph's state {}", x0.size(),
 							graph.total_dim));
@@ -39,16 +181,11 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	const std::vector<int>& nodes = guess.nodes;
 	const int n_A = graph.num_agents;
 
-	// What the MILP selects from: one option per group. With per-coupling
+	// What the solve selects from: one option per group. With per-coupling
 	// choices (guess.couplings), a group per coupling, an option per
 	// feasible assignment of its variables, covering the coupling's objects
 	// and its agents' visits; otherwise one group of the whole feasible
 	// assignments.
-	struct Option {
-		int group;
-		const AssignmentGuess* guess;
-		const std::vector<int>* objects;  // null: the option covers every column
-	};
 	std::vector<Option> choices;
 	int n_groups = 0;
 	if (!guess.couplings.empty()) {
@@ -72,71 +209,77 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	const SubgraphOfConstraints subgraph(const_cast<GraphOfConstraints*>(&graph), nodes);
 	const RoutingPresolve presolve = BuildRoutingPresolve(graph, subgraph);
 	const int n_V = subgraph.num_nodes();
-	std::vector<int> node_of(n_V, -1), row_of(n_V, -1);
+	const int n_N = n_V + 2, sink = n_N - 1;
+	std::vector<int> row_of(n_V, -1);
+
+	RouteInstance in;
+	in.n_agents = n_A;
+	in.n_routing = n_N;
+	in.n_groups = n_groups;
+	in.n_vars = subgraph.num_variables();
+	in.n_binaries = static_cast<int>(graph._binary_cond_sym_vars.size());
+	in.min_step = kMinStep;
+	in.min_max = min_max;
+	in.length_weight = length_weight;
+	in.node_of.assign(n_N, -1);
 	for (size_t r = 0; r < nodes.size(); ++r) {
 		const int sg = subgraph.subgraph_id(nodes[r]);
-		if (sg >= 0) node_of[sg] = nodes[r], row_of[sg] = static_cast<int>(r);
+		if (sg >= 0) in.node_of[sg + 1] = nodes[r], row_of[sg] = static_cast<int>(r);
 	}
+	in.dwell.assign(n_N, 0.0);
+	for (int ri = 1; ri < sink; ++ri) in.dwell[ri] = graph.get_node_dwell(in.node_of[ri]);
 	auto agent_q = [&](const Eigen::MatrixXd& X, int r, int j) -> Eigen::VectorXd {
 		return X.row(r).segment(graph.agent_col_offset(j), graph.robot_ambient_dim(j)).transpose();
 	};
 
-	// One configuration per (node, agent): the first feasible assignment's
-	// that has the agent there.
+	// Options: their groups, the agents they give the rows, and their visits.
+	// One configuration per (node, agent): the first option's that has the
+	// agent there.
+	for (const auto& [var, row] : subgraph._variable_to_subgraph_variable_id) in.var_row[var] = row;
 	std::vector<std::vector<Eigen::VectorXd>> q(n_V, std::vector<Eigen::VectorXd>(n_A));
-	std::vector<std::vector<std::vector<bool>>> visits(F, std::vector<std::vector<bool>>(n_A, std::vector<bool>(n_V)));
+	in.option_group.resize(F);
+	in.option_assignments.resize(F);
+	in.option_visits.assign(F, std::vector<std::vector<int>>(n_A));
 	for (int f = 0; f < F; ++f) {
 		const AssignmentGuess& fa = *choices[f].guess;
 		if (fa.X.rows() != static_cast<int>(nodes.size()) || fa.X.cols() != graph.total_dim)
 			throw std::invalid_argument("SolveRoutes: a feasible guess's X doesn't match the guess's nodes");
-		for (int j = 0; j < n_A; ++j)
+		in.option_group[f] = choices[f].group;
+		for (const auto& [var, j] : fa.assignments)
+			if (const auto it = in.var_row.find(var); it != in.var_row.end())
+				in.option_assignments[f].push_back({it->second, j});
+		for (int j = 0; j < n_A; ++j) {
+			std::vector<bool> seen(n_V, false);
 			for (int node : fa.routes.at(j)) {
 				const int sg = subgraph.subgraph_id(node);
-				if (sg < 0) continue;
-				visits[f][j][sg] = true;
+				if (sg < 0 || seen[sg]) continue;
+				seen[sg] = true;
 				const Eigen::VectorXd qj = agent_q(fa.X, row_of[sg], j);
 				if (q[sg][j].size() == 0) q[sg][j] = qj;
 				else if (!q[sg][j].isApprox(qj, 1e-9))
 					out.log.push_back(fmt::format("node {} agent {}: assignments place it differently; using the "
 								      "first's configuration",
-								      node_of[sg], j));
+								      in.node_of[sg + 1], j));
 			}
-	}
-
-	MathematicalProgram prog;
-	// Option selectors, one per group, and the assignment matrix they imply.
-	const VectorXDecisionVariable s = prog.NewBinaryVariables(F, "s");
-	{
-		std::vector<Expression> chosen(n_groups);
-		for (int f = 0; f < F; ++f) chosen[choices[f].group] += Expression(s(f));
-		for (const Expression& e : chosen) prog.AddLinearEqualityConstraint(e, 1.0);
-	}
-	const int n_vars = subgraph.num_variables();
-	const MatrixXDecisionVariable A = prog.NewContinuousVariables(n_vars, n_A, "Assignments");
-	std::vector<int> var_of_row(n_vars, -1);
-	for (const auto& [var, row] : subgraph._variable_to_subgraph_variable_id) var_of_row[row] = var;
-	for (int k = 0; k < n_vars; ++k)
-		for (int j = 0; j < n_A; ++j) {
-			Expression e = Expression(A(k, j));
-			for (int f = 0; f < F; ++f) {
-				const auto it = choices[f].guess->assignments.find(var_of_row[k]);
-				if (it != choices[f].guess->assignments.end() && it->second == j) e -= Expression(s(f));
-			}
-			prog.AddLinearEqualityConstraint(e, 0.0);
+			for (int sg = 0; sg < n_V; ++sg)
+				if (seen[sg]) in.option_visits[f][j].push_back(sg + 1);
 		}
-	AddRoleExactlyOneAgent(prog, subgraph, A, n_A);
-	AddCommittedAssignments(prog, graph, subgraph, A);
-	AddAssignmentVariableConstraints(prog, graph, subgraph, A);
+	}
+	// The rows' rules: allowed agents, commitments, pairs that differ.
+	in.allowed_agents.assign(in.n_vars, {});
+	in.committed.assign(in.n_vars, -1);
+	for (const auto& [var, allowed] : graph.var_candidates)
+		if (const int row = subgraph.subgraph_variable_id(var); row >= 0) in.allowed_agents[row] = allowed;
+	for (const auto& [var, agent] : graph.committed_assignments)
+		if (const int row = subgraph.subgraph_variable_id(var); row >= 0) in.committed[row] = agent;
+	for (const auto& [v1, v2] : graph.var_ineq_pairs) {
+		const int r1 = subgraph.subgraph_variable_id(v1), r2 = subgraph.subgraph_variable_id(v2);
+		if (r1 >= 0 && r2 >= 0) in.distinct_rows.push_back({r1, r2});
+	}
 
 	// Per agent: arcs between the nodes it can visit, each priced (arcs into
-	// the sink cost nothing). Routing indices: depot 0, node sg + 1, sink
-	// n_V + 1.
-	const int n_N = n_V + 2;
-	struct Arc {
-		int j, a, b;  // routing indices
-		double length;
-	};
-	std::vector<std::vector<Arc>> agent_arcs(n_A);
+	// the sink cost nothing).
+	in.arcs.assign(n_A, {});
 	for (int j = 0; j < n_A; ++j) {
 		const int d = graph.robot_ambient_dim(j);
 		const Eigen::VectorXd start = x0.segment(graph.agent_col_offset(j), d);
@@ -146,15 +289,15 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		auto config = [&](int ri) -> const Eigen::VectorXd& { return ri == 0 ? start : q[ri - 1][j]; };
 		std::vector<int> tails = can, heads = can;
 		tails.insert(tails.begin(), 0);
-		heads.push_back(n_N - 1);
-		std::vector<Arc>& mine = agent_arcs[j];
+		heads.push_back(sink);
+		std::vector<RouteArc>& mine = in.arcs[j];
 		for (int a : tails)
 			for (int b : heads)
-				if (a != b && presolve.arc_allowed(j, a, b)) mine.push_back({j, a, b, 0.0});
+				if (a != b && presolve.arc_allowed(j, a, b)) mine.push_back({a, b, 0.0});
 		// Every priced arc's cost in one call.
 		std::vector<int> priced;
 		for (size_t k = 0; k < mine.size(); ++k)
-			if (mine[k].b != n_N - 1) priced.push_back(static_cast<int>(k));
+			if (mine[k].b != sink) priced.push_back(static_cast<int>(k));
 		if (!priced.empty()) {
 			Eigen::MatrixXd from(priced.size(), d), to(priced.size(), d);
 			for (size_t r = 0; r < priced.size(); ++r) {
@@ -168,195 +311,267 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		}
 	}
 
-	// Node timestamps, in the arcs' cost units: a used arc a -> b has
-	// t(b) >= t(a) + dwell(a) + duration, its cost (at least kMinStep, so
-	// zero-cost arcs still order their stops); an ordering u -> v has
-	// t(v) >= t(u) + dwell(u) + the edge's minimum time delta. `horizon`
-	// bounds every timestamp: each stop's costliest incoming arc and dwell,
-	// plus every delta.
-	constexpr double kMinStep = 1e-3;
-	auto dwell = [&](int ri) { return ri == 0 || ri == n_N - 1 ? 0.0 : graph.get_node_dwell(node_of[ri - 1]); };
-	std::vector<double> costliest_in(n_N, 0.0);
-	for (const auto& mine : agent_arcs)
-		for (const Arc& arc : mine) costliest_in[arc.b] = std::max(costliest_in[arc.b], std::max(arc.length, kMinStep));
-	double horizon = 1.0;
-	for (int ri = 1; ri < n_N; ++ri) horizon += costliest_in[ri] + dwell(ri);
-	for (const auto& [uv, delta] : graph.edge_to_min_tau_map) horizon += delta;
-	const double M = 2.0 * horizon;
-	const VectorXDecisionVariable t = prog.NewContinuousVariables(n_N, "t");
-	prog.AddBoundingBoxConstraint(0.0, horizon, t);
-	prog.AddBoundingBoxConstraint(0.0, 0.0, t(0));
-	const std::vector<drake::symbolic::Variable> cond = AddConditionBinaryVars(prog, graph);
-	const Eigen::VectorXi unassigned = Eigen::VectorXi::Constant(graph.num_variables, -1);
-	AddOrderingConstraints(prog, graph, subgraph, t, M, A, unassigned, cond, [&](int u, int v) {
+	// Orderings, as AddOrderingConstraints reads them: t(v) >= t(u) +
+	// dwell(u) + the edge's minimum time delta, hard or while its condition
+	// holds; one into a node already done (u remaining) forbids its condition.
+	auto separation = [&](int u, int v) {
 		const auto it = graph.edge_to_min_tau_map.find({u, v});
 		return graph.get_node_dwell(u) + (it == graph.edge_to_min_tau_map.end() ? 0.0 : it->second);
-	});
-
-	// Same-agent orderings: when every option visiting u and v (one coupling
-	// group) has one agent at both, that agent travels from u to v in
-	// between, so t(v) - t(u) >= dwell(u) + the chosen option's agent's
-	// shortest u -> v path over its priced arcs. A valid inequality: it puts
-	// the travel along a chain of such orderings into the LP bound, which the
-	// arc rows' big-M lose.
+	};
+	for (const auto& edge : subgraph.structure.edges()) {
+		const int su = subgraph.subgraph_id(edge.u), sv = subgraph.subgraph_id(edge.e->to);
+		if (su >= 0 && sv >= 0) in.orderings.push_back({su + 1, sv + 1, separation(edge.u, edge.e->to), false, {}});
+	}
+	for (const auto& [uv, formula] : graph._conditional_ordering_map) {
+		const int su = subgraph.subgraph_id(uv.first), sv = subgraph.subgraph_id(uv.second);
+		if (su >= 0 && sv >= 0)
+			in.orderings.push_back({su + 1, sv + 1, separation(uv.first, uv.second), true,
+						TranslateGuard(formula, graph, subgraph)});
+		else if (su >= 0 && Resolvable(formula, graph, subgraph))
+			in.forbidden.push_back(TranslateGuard(formula, graph, subgraph));
+	}
+	// `horizon` bounds every timestamp: each stop's costliest incoming arc
+	// and dwell, plus every delta.
 	{
-		std::vector<Eigen::MatrixXd> sp(n_A, Eigen::MatrixXd::Constant(n_N, n_N, kInf));
-		for (int j = 0; j < n_A; ++j) {
-			Eigen::MatrixXd& D = sp[j];
-			for (int ri = 0; ri < n_N; ++ri) D(ri, ri) = 0.0;
-			for (const Arc& arc : agent_arcs[j])
-				if (arc.b != n_N - 1)
-					D(arc.a, arc.b) = std::min(D(arc.a, arc.b), dwell(arc.a) + std::max(arc.length, kMinStep));
-			for (int k = 0; k < n_N; ++k)
-				for (int a2 = 0; a2 < n_N; ++a2)
-					if (D(a2, k) < kInf)
-						for (int b2 = 0; b2 < n_N; ++b2) D(a2, b2) = std::min(D(a2, b2), D(a2, k) + D(k, b2));
-		}
-		// The one agent option f puts at sg, or -1 (none, or several).
-		auto sole_agent = [&](int f, int sg) {
-			int who = -1;
-			for (int j = 0; j < n_A; ++j)
-				if (visits[f][j][sg]) {
-					if (who >= 0) return -2;
-					who = j;
-				}
-			return who;
-		};
-		int added = 0;
-		for (const auto& edge : subgraph.structure.edges()) {
-			const int su = subgraph.subgraph_id(edge.u), sv = subgraph.subgraph_id(edge.e->to);
-			if (su < 0 || sv < 0) continue;
-			int group = -1;
-			bool ok = true;
-			Expression travel;
-			for (int f = 0; f < F && ok; ++f) {
-				const int ju = sole_agent(f, su), jv = sole_agent(f, sv);
-				if (ju == -1 && jv == -1) continue;            // option covers neither
-				ok = ju >= 0 && ju == jv && (group < 0 || group == choices[f].group);
-				group = choices[f].group;
-				if (ok) {
-					// The path leaves u (its dwell counted once, below).
-					const double path = sp[ju](su + 1, sv + 1) - dwell(su + 1);
-					ok = path < kInf;
-					travel += std::max(path, 0.0) * Expression(s(f));
-				}
-			}
-			if (!ok || group < 0) continue;
-			prog.AddLinearConstraint(Expression(t(sv + 1)) - Expression(t(su + 1)) - travel, dwell(su + 1), kInf);
-			++added;
-		}
-		out.log.push_back(fmt::format("{} same-agent ordering rows", added));
+		std::vector<double> costliest_in(n_N, 0.0);
+		for (const auto& mine : in.arcs)
+			for (const RouteArc& arc : mine)
+				costliest_in[arc.b] = std::max(costliest_in[arc.b], std::max(arc.length, kMinStep));
+		in.horizon = 1.0;
+		for (int ri = 1; ri < n_N; ++ri) in.horizon += costliest_in[ri] + in.dwell[ri];
+		for (const auto& [uv, delta] : graph.edge_to_min_tau_map) in.horizon += delta;
 	}
+	int n_arcs = 0;
+	for (const auto& mine : in.arcs) n_arcs += static_cast<int>(mine.size());
+	out.arcs = n_arcs;
 
-	// Per agent: flow = its visits; a used arc moves forward by its duration.
-	std::vector<Arc> arcs;
-	std::vector<VectorXDecisionVariable> Z(n_A);
-	std::vector<Expression> agent_cost(n_A);
-	for (int j = 0; j < n_A; ++j) {
-		const std::vector<Arc>& mine = agent_arcs[j];
-		Z[j] = prog.NewBinaryVariables(mine.size(), fmt::format("Z_{}", j));
-		std::vector<Expression> in(n_N), outflow(n_N);
-		for (size_t k = 0; k < mine.size(); ++k) {
-			const Arc& arc = mine[k];
-			outflow[arc.a] += Expression(Z[j](k));
-			in[arc.b] += Expression(Z[j](k));
-			agent_cost[j] += arc.length * Z[j](k);
-			const double step = dwell(arc.a) + (arc.b == n_N - 1 ? 0.0 : std::max(arc.length, kMinStep));
-			prog.AddLinearConstraint(Expression(t(arc.b)) - Expression(t(arc.a)) - step + M * (1.0 - Z[j](k)), 0.0,
-						 kInf);
-		}
-		prog.AddLinearEqualityConstraint(outflow[0], 1.0);
-		prog.AddLinearEqualityConstraint(in[n_N - 1], 1.0);
-		for (int sg = 0; sg < n_V; ++sg) {
-			// Visit indicator: the selected assignment has the agent here.
-			Expression visit;
-			for (int f = 0; f < F; ++f)
-				if (visits[f][j][sg]) visit += Expression(s(f));
-			prog.AddLinearEqualityConstraint(in[sg + 1] - visit, 0.0);
-			prog.AddLinearEqualityConstraint(outflow[sg + 1] - visit, 0.0);
-		}
-		arcs.insert(arcs.end(), mine.begin(), mine.end());
-	}
 	// GOC_MPC_ROUTE_INSTANCE=<path>: write the routing instance there as JSON
 	// (routing indices: depot 0, node sg + 1, sink n_V + 1), for solving it
 	// with other solvers.
-	if (const char* path = std::getenv("GOC_MPC_ROUTE_INSTANCE"); path != nullptr && *path) {
-		std::FILE* fp = std::fopen(path, "w");
-		if (fp == nullptr) throw std::runtime_error(fmt::format("SolveRoutes: can't write {}", path));
-		std::vector<double> dwells(n_N);
-		for (int ri = 0; ri < n_N; ++ri) dwells[ri] = dwell(ri);
-		fmt::print(fp, "{{\"n_agents\": {}, \"n_routing\": {}, \"min_step\": {}, \"node_of\": [{}], \"dwell\": [{}],\n",
-			   n_A, n_N, kMinStep, fmt::join(node_of, ", "), fmt::join(dwells, ", "));
-		fmt::print(fp, " \"options\": [\n");
-		for (int f = 0; f < F; ++f) {
-			std::vector<std::string> asg, vis;
-			for (const auto& [var, j] : choices[f].guess->assignments) asg.push_back(fmt::format("\"{}\": {}", var, j));
-			for (int j = 0; j < n_A; ++j) {
-				std::vector<int> v;
-				for (int sg = 0; sg < n_V; ++sg)
-					if (visits[f][j][sg]) v.push_back(sg + 1);
-				vis.push_back(fmt::format("[{}]", fmt::join(v, ", ")));
-			}
-			fmt::print(fp, "  {{\"group\": {}, \"assignments\": {{{}}}, \"visits\": [{}]}}{}\n", choices[f].group,
-				   fmt::join(asg, ", "), fmt::join(vis, ", "), f + 1 < F ? "," : "");
-		}
-		fmt::print(fp, " ],\n \"arcs\": [\n");
-		for (int j = 0; j < n_A; ++j) {
-			std::vector<std::string> a;
-			for (const Arc& arc : agent_arcs[j]) a.push_back(fmt::format("[{}, {}, {}]", arc.a, arc.b, arc.length));
-			fmt::print(fp, "  [{}]{}\n", fmt::join(a, ", "), j + 1 < n_A ? "," : "");
-		}
-		fmt::print(fp, " ]}}\n");
-		std::fclose(fp);
-	}
-	Expression total;
-	for (const Expression& c : agent_cost) total += c;
-	if (min_max) {
-		// The makespan: every route ends at the sink, so t(sink) is the last
-		// agent's finish, waits for orderings and deltas included. It is at
-		// least each agent's own route duration (travel and dwells), a valid
-		// inequality the arc rows' big-M relaxation loses.
-		size_t first_arc = 0;
-		for (int j = 0; j < n_A; ++j) {
-			Expression busy;
-			for (size_t k = 0; k < agent_arcs[j].size(); ++k) {
-				const Arc& arc = agent_arcs[j][k];
-				busy += (dwell(arc.a) + (arc.b == n_N - 1 ? 0.0 : std::max(arc.length, kMinStep))) * Z[j](k);
-			}
-			first_arc += agent_arcs[j].size();
-			prog.AddLinearConstraint(Expression(t(n_N - 1)) - busy, 0.0, kInf);
-		}
-		prog.AddLinearCost(Expression(t(n_N - 1)) + length_weight * total);
-	} else {
-		prog.AddLinearCost(total);
-	}
+	if (const char* path = std::getenv("GOC_MPC_ROUTE_INSTANCE"); path != nullptr && *path) WriteInstance(path, in);
 
-	drake::solvers::SolverOptions options;
-	options.SetOption(drake::solvers::GurobiSolver::id(), "MIPGap", mip_gap);
-	options.SetOption(drake::solvers::GurobiSolver::id(), "OutputFlag", 0);
-	// GOC_MPC_ROUTE_GUROBI_LOG=<path>: append Gurobi's log of every routing solve there.
-	if (const char* log_path = std::getenv("GOC_MPC_ROUTE_GUROBI_LOG"); log_path != nullptr && *log_path) {
-		options.SetOption(drake::solvers::GurobiSolver::id(), "OutputFlag", 1);
-		options.SetOption(drake::solvers::GurobiSolver::id(), "LogFile", std::string(log_path));
-	}
+	std::optional<RouteStart> start;
+	if (previous != nullptr && previous->success) start = StartFrom(*previous, in, choices, subgraph, out.log);
+
+	// The solve: the chosen options, each agent's route, each routing index's time.
+	std::vector<int> chosen;
+	std::vector<std::vector<int>> routes;
+	std::vector<double> times;
+	std::string status;
+	double optimizer_ms = std::numeric_limits<double>::quiet_NaN();
 	const auto built = std::chrono::steady_clock::now();
-	const auto result = drake::solvers::Solve(prog, std::nullopt, options);
-	const auto solved = std::chrono::steady_clock::now();
-	out.solver = result.get_solver_id().name();
-	out.arcs = static_cast<int>(arcs.size());
-	if (!result.is_success()) {
-		out.log.push_back(fmt::format("{}: {}", out.solver, fmt::format("{}", result.get_solution_result())));
-		out.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-		return out;
+	if (options.backend == RouteBackend::kCpSat) {
+		RouteInstanceSolution solution = SolveRouteInstanceCpSat(in, options, start ? &*start : nullptr);
+		out.solver = solution.solver;
+		status = solution.status;
+		out.log.insert(out.log.end(), solution.log.begin(), solution.log.end());
+		if (!solution.success) {
+			out.log.push_back(fmt::format("{}: {}", out.solver, status));
+			out.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			return out;
+		}
+		chosen = std::move(solution.chosen);
+		routes = std::move(solution.routes);
+		times = std::move(solution.times);
+	} else {
+		MathematicalProgram prog;
+		// Option selectors, one per group, and the assignment matrix they imply.
+		const VectorXDecisionVariable s = prog.NewBinaryVariables(F, "s");
+		{
+			std::vector<Expression> per_group(n_groups);
+			for (int f = 0; f < F; ++f) per_group[choices[f].group] += Expression(s(f));
+			for (const Expression& e : per_group) prog.AddLinearEqualityConstraint(e, 1.0);
+		}
+		const MatrixXDecisionVariable A = prog.NewContinuousVariables(in.n_vars, n_A, "Assignments");
+		{
+			std::vector<std::vector<Expression>> given(in.n_vars, std::vector<Expression>(n_A));
+			for (int f = 0; f < F; ++f)
+				for (const auto& [row, j] : in.option_assignments[f]) given[row][j] += Expression(s(f));
+			for (int k = 0; k < in.n_vars; ++k)
+				for (int j = 0; j < n_A; ++j) prog.AddLinearEqualityConstraint(Expression(A(k, j)) - given[k][j], 0.0);
+		}
+		AddRoleExactlyOneAgent(prog, subgraph, A, n_A);
+		AddCommittedAssignments(prog, graph, subgraph, A);
+		AddAssignmentVariableConstraints(prog, graph, subgraph, A);
+
+		// Node timestamps: a used arc a -> b has t(b) >= t(a) + its step
+		// (RouteInstance::step); the orderings as above.
+		const double M = 2.0 * in.horizon;
+		const VectorXDecisionVariable t = prog.NewContinuousVariables(n_N, "t");
+		prog.AddBoundingBoxConstraint(0.0, in.horizon, t);
+		prog.AddBoundingBoxConstraint(0.0, 0.0, t(0));
+		const std::vector<drake::symbolic::Variable> cond = AddConditionBinaryVars(prog, graph);
+		const Eigen::VectorXi unassigned = Eigen::VectorXi::Constant(graph.num_variables, -1);
+		AddOrderingConstraints(prog, graph, subgraph, t, M, A, unassigned, cond, separation);
+
+		// Same-agent orderings: when every option visiting u and v (one
+		// coupling group) has one agent at both, that agent travels from u to
+		// v in between, so t(v) - t(u) >= dwell(u) + the chosen option's
+		// agent's shortest u -> v path over its priced arcs. A valid
+		// inequality: it puts the travel along a chain of such orderings into
+		// the LP bound, which the arc rows' big-M lose.
+		{
+			std::vector<std::vector<std::vector<bool>>> visits(
+				F, std::vector<std::vector<bool>>(n_A, std::vector<bool>(n_N, false)));
+			for (int f = 0; f < F; ++f)
+				for (int j = 0; j < n_A; ++j)
+					for (int ri : in.option_visits[f][j]) visits[f][j][ri] = true;
+			std::vector<Eigen::MatrixXd> sp(n_A, Eigen::MatrixXd::Constant(n_N, n_N, kInf));
+			for (int j = 0; j < n_A; ++j) {
+				Eigen::MatrixXd& D = sp[j];
+				for (int ri = 0; ri < n_N; ++ri) D(ri, ri) = 0.0;
+				for (const RouteArc& arc : in.arcs[j])
+					if (arc.b != sink) D(arc.a, arc.b) = std::min(D(arc.a, arc.b), in.step(arc.a, arc.b, arc.length));
+				for (int k = 0; k < n_N; ++k)
+					for (int a2 = 0; a2 < n_N; ++a2)
+						if (D(a2, k) < kInf)
+							for (int b2 = 0; b2 < n_N; ++b2) D(a2, b2) = std::min(D(a2, b2), D(a2, k) + D(k, b2));
+			}
+			// The one agent option f puts at routing index ri, or -1 (none) or -2 (several).
+			auto sole_agent = [&](int f, int ri) {
+				int who = -1;
+				for (int j = 0; j < n_A; ++j)
+					if (visits[f][j][ri]) {
+						if (who >= 0) return -2;
+						who = j;
+					}
+				return who;
+			};
+			int added = 0;
+			for (const auto& edge : subgraph.structure.edges()) {
+				const int su = subgraph.subgraph_id(edge.u), sv = subgraph.subgraph_id(edge.e->to);
+				if (su < 0 || sv < 0) continue;
+				const int u = su + 1, v = sv + 1;
+				int group = -1;
+				bool ok = true;
+				Expression travel;
+				for (int f = 0; f < F && ok; ++f) {
+					const int ju = sole_agent(f, u), jv = sole_agent(f, v);
+					if (ju == -1 && jv == -1) continue;  // option covers neither
+					ok = ju >= 0 && ju == jv && (group < 0 || group == choices[f].group);
+					group = choices[f].group;
+					if (ok) {
+						// The path leaves u (its dwell counted once, below).
+						const double path = sp[ju](u, v) - in.dwell[u];
+						ok = path < kInf;
+						travel += std::max(path, 0.0) * Expression(s(f));
+					}
+				}
+				if (!ok || group < 0) continue;
+				prog.AddLinearConstraint(Expression(t(v)) - Expression(t(u)) - travel, in.dwell[u], kInf);
+				++added;
+			}
+			out.log.push_back(fmt::format("{} same-agent ordering rows", added));
+		}
+
+		// Per agent: flow = its visits; a used arc moves forward by its step.
+		std::vector<VectorXDecisionVariable> Z(n_A);
+		Expression total;
+		for (int j = 0; j < n_A; ++j) {
+			const std::vector<RouteArc>& mine = in.arcs[j];
+			Z[j] = prog.NewBinaryVariables(mine.size(), fmt::format("Z_{}", j));
+			std::vector<Expression> in_flow(n_N), out_flow(n_N);
+			for (size_t k = 0; k < mine.size(); ++k) {
+				const RouteArc& arc = mine[k];
+				out_flow[arc.a] += Expression(Z[j](k));
+				in_flow[arc.b] += Expression(Z[j](k));
+				total += arc.length * Z[j](k);
+				prog.AddLinearConstraint(Expression(t(arc.b)) - Expression(t(arc.a)) - in.step(arc.a, arc.b, arc.length) +
+								 M * (1.0 - Z[j](k)),
+							 0.0, kInf);
+			}
+			prog.AddLinearEqualityConstraint(out_flow[0], 1.0);
+			prog.AddLinearEqualityConstraint(in_flow[sink], 1.0);
+			std::vector<Expression> visit(n_N);
+			for (int f = 0; f < F; ++f)
+				for (int ri : in.option_visits[f][j]) visit[ri] += Expression(s(f));
+			for (int ri = 1; ri < sink; ++ri) {
+				prog.AddLinearEqualityConstraint(in_flow[ri] - visit[ri], 0.0);
+				prog.AddLinearEqualityConstraint(out_flow[ri] - visit[ri], 0.0);
+			}
+		}
+		// MIP start.
+		if (start) {
+			for (int f = 0; f < F; ++f) prog.SetInitialGuess(s(f), 0.0);
+			for (int f : start->options) prog.SetInitialGuess(s(f), 1.0);
+			int warm_routes = 0;
+			for (int j = 0; j < n_A; ++j) {
+				if (start->routes[j].empty()) continue;
+				std::set<std::pair<int, int>> used;
+				for (size_t i = 0; i + 1 < start->routes[j].size(); ++i)
+					used.insert({start->routes[j][i], start->routes[j][i + 1]});
+				Eigen::VectorXd z(in.arcs[j].size());
+				for (size_t k = 0; k < in.arcs[j].size(); ++k) z(k) = used.contains({in.arcs[j][k].a, in.arcs[j][k].b});
+				prog.SetInitialGuess(Z[j], z);
+				++warm_routes;
+			}
+			out.log.push_back(fmt::format("MIP start: every group's option, {} of {} agents' routes", warm_routes, n_A));
+		}
+
+		if (min_max) {
+			// The makespan: every route ends at the sink, so t(sink) is the
+			// last agent's finish, waits for orderings and deltas included. It
+			// is at least each agent's own route duration (travel and dwells),
+			// a valid inequality the arc rows' big-M relaxation loses.
+			for (int j = 0; j < n_A; ++j) {
+				Expression busy;
+				for (size_t k = 0; k < in.arcs[j].size(); ++k) {
+					const RouteArc& arc = in.arcs[j][k];
+					busy += in.step(arc.a, arc.b, arc.length) * Z[j](k);
+				}
+				prog.AddLinearConstraint(Expression(t(sink)) - busy, 0.0, kInf);
+			}
+			prog.AddLinearCost(Expression(t(sink)) + length_weight * total);
+		} else {
+			prog.AddLinearCost(total);
+		}
+
+		drake::solvers::SolverOptions solver_options;
+		solver_options.SetOption(drake::solvers::GurobiSolver::id(), "MIPGap", options.gap);
+		solver_options.SetOption(drake::solvers::GurobiSolver::id(), "TimeLimit", options.time_limit);
+		solver_options.SetOption(drake::solvers::GurobiSolver::id(), "OutputFlag", 0);
+		// GOC_MPC_ROUTE_GUROBI_LOG=<path>: append Gurobi's log of every routing solve there.
+		if (const char* log_path = std::getenv("GOC_MPC_ROUTE_GUROBI_LOG"); log_path != nullptr && *log_path) {
+			solver_options.SetOption(drake::solvers::GurobiSolver::id(), "OutputFlag", 1);
+			solver_options.SetOption(drake::solvers::GurobiSolver::id(), "LogFile", std::string(log_path));
+		}
+		const auto result = drake::solvers::Solve(prog, std::nullopt, solver_options);
+		out.solver = result.get_solver_id().name();
+		status = fmt::format("{}", result.get_solution_result());
+		if (!result.is_success()) {
+			out.log.push_back(fmt::format("{}: {}", out.solver, status));
+			out.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			return out;
+		}
+		if (result.get_solver_id() == drake::solvers::GurobiSolver::id())
+			optimizer_ms = 1e3 * result.get_solver_details<drake::solvers::GurobiSolver>().optimizer_time;
+		for (int f = 0; f < F; ++f)
+			if (result.GetSolution(s(f)) > 0.5) chosen.push_back(f);
+		// Each agent's route: follow its used arcs from the depot.
+		routes.assign(n_A, {});
+		for (int j = 0; j < n_A; ++j) {
+			const Eigen::VectorXd z = result.GetSolution(Z[j]);
+			for (int at = 0; at != sink;) {
+				int next = -1;
+				for (size_t k = 0; k < in.arcs[j].size(); ++k)
+					if (in.arcs[j][k].a == at && z(k) > 0.5) {
+						next = in.arcs[j][k].b;
+						break;
+					}
+				if (next < 0) throw std::runtime_error("SolveRoutes: a route breaks off");
+				if (next != sink) routes[j].push_back(next);
+				at = next;
+			}
+		}
+		times.resize(n_N);
+		for (int ri = 0; ri < n_N; ++ri) times[ri] = result.GetSolution(t(ri));
 	}
+	const auto solved = std::chrono::steady_clock::now();
+
 	out.success = true;
-	out.objective = result.get_optimal_cost();
 	// The chosen options: their assignments, and their columns of X: each
 	// agent's where it visits, each object's from the option placing it
 	// (else the guess's, x0 for an object nothing references).
-	std::vector<int> chosen;
-	for (int f = 0; f < F; ++f)
-		if (result.GetSolution(s(f)) > 0.5) chosen.push_back(f);
 	out.X = guess.X;
 	for (int j = 0; j < n_A; ++j)
 		out.X.middleCols(graph.agent_col_offset(j), graph.robot_ambient_dim(j))
@@ -380,51 +595,40 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 			}
 		}
 	}
-	// Each agent's route: follow its used arcs from the depot.
 	out.routes.assign(n_A, {});
 	out.agent_costs.assign(n_A, 0.0);
-	size_t first = 0;
 	for (int j = 0; j < n_A; ++j) {
-		const Eigen::VectorXd z = result.GetSolution(Z[j]);
-		for (int at = 0; at != n_N - 1;) {
-			int next = -1;
-			for (size_t k = 0; k < static_cast<size_t>(z.size()); ++k) {
-				const Arc& arc = arcs[first + k];
-				if (arc.a == at && z(k) > 0.5) {
-					next = arc.b;
-					out.agent_costs[j] += arc.length;
-					break;
-				}
-			}
-			if (next < 0) throw std::runtime_error("SolveRoutes: a route breaks off");
-			if (next != n_N - 1) out.routes[j].push_back(node_of[next - 1]);
-			at = next;
+		std::map<std::pair<int, int>, double> length;
+		for (const RouteArc& arc : in.arcs[j]) length[{arc.a, arc.b}] = arc.length;
+		int at = 0;
+		for (int ri : routes[j]) {
+			out.routes[j].push_back(in.node_of[ri]);
+			out.agent_costs[j] += length.at({at, ri});
+			at = ri;
 		}
-		first += z.size();
 	}
 	for (double c : out.agent_costs) out.cost += c;
-	out.makespan = result.GetSolution(t(n_N - 1));
+	out.makespan = times[sink];
+	out.objective = min_max ? out.makespan + length_weight * out.cost : out.cost;
 	out.times.assign(nodes.size(), std::numeric_limits<double>::quiet_NaN());
-	for (int sg = 0; sg < n_V; ++sg) out.times[row_of[sg]] = result.GetSolution(t(sg + 1));
+	for (int sg = 0; sg < n_V; ++sg) out.times[row_of[sg]] = times[sg + 1];
 	std::vector<std::pair<double, int>> by_time;
-	for (int sg = 0; sg < n_V; ++sg) {
-		bool visited = false;
-		for (int f : chosen)
-			for (int j = 0; j < n_A; ++j) visited = visited || visits[f][j][sg];
-		if (visited) by_time.push_back({result.GetSolution(t(sg + 1)), node_of[sg]});
+	{
+		std::vector<bool> visited(n_N, false);
+		for (const auto& route : routes)
+			for (int ri : route) visited[ri] = true;
+		for (int ri = 1; ri < sink; ++ri)
+			if (visited[ri]) by_time.push_back({times[ri], in.node_of[ri]});
 	}
 	std::sort(by_time.begin(), by_time.end());
 	for (const auto& [time, node] : by_time) out.order.push_back(node);
 	std::vector<std::string> named;
 	for (const auto& [var, j] : out.assignments) named.push_back(fmt::format("var {} -> agent {}", var, j));
-	out.log.push_back(fmt::format("{}: {} options in {} group(s), {} arcs; chose [{}], cost {:.4f}, makespan {:.4f}; built in {:.1f} ms, "
-				      "solved in {:.1f} ms (optimizer {:.1f} ms)",
-				      out.solver, F, n_groups, out.arcs, fmt::join(named, ", "), out.cost, out.makespan,
+	out.log.push_back(fmt::format("{} ({}): {} options in {} group(s), {} arcs; chose [{}], cost {:.4f}, makespan {:.4f}; "
+				      "built in {:.1f} ms, solved in {:.1f} ms (optimizer {:.1f} ms)",
+				      out.solver, status, F, n_groups, out.arcs, fmt::join(named, ", "), out.cost, out.makespan,
 				      1e3 * std::chrono::duration<double>(built - t0).count(),
-				      1e3 * std::chrono::duration<double>(solved - built).count(),
-				      result.get_solver_id() == drake::solvers::GurobiSolver::id()
-					      ? 1e3 * result.get_solver_details<drake::solvers::GurobiSolver>().optimizer_time
-					      : std::numeric_limits<double>::quiet_NaN()));
+				      1e3 * std::chrono::duration<double>(solved - built).count(), optimizer_ms));
 	out.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	return out;
 }

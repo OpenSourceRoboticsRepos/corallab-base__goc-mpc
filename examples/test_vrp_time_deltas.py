@@ -12,7 +12,7 @@ Run: python examples/test_vrp_time_deltas.py
 import numpy as np
 from pydrake.symbolic import logical_and
 
-from goc_mpc import GraphOfConstraints, PropagationOracle, VRPWaypointMPC, WaypointObjective
+from goc_mpc import GraphOfConstraints, PropagationOracle, RouteSolverOptions, VRPWaypointMPC, WaypointObjective
 from goc_mpc._ext.configuration_spline import Block, CubicConfigurationSpline
 
 R2 = [Block.R(2)]
@@ -32,7 +32,8 @@ def pin(graph, node, agent, xy):
 def solve(graph, x0):
     splines = [CubicConfigurationSpline(spec) for spec in graph._robot_specs]
     vrp = VRPWaypointMPC(graph, splines, initialization_oracle=PropagationOracle({}),
-                         objective=WaypointObjective.kMinMaxL2, mip_gap=1e-6)
+                         objective=WaypointObjective.kMinMaxL2,
+                         route_solver=RouteSolverOptions(gap=1e-6))
     assert vrp.solve(list(range(graph.structure.num_nodes)), np.asarray(x0, dtype=float))
     return vrp.view_route_solution()
 

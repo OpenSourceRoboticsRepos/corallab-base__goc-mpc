@@ -61,6 +61,25 @@ set(VAMP_BUILD_PYTHON_BINDINGS OFF CACHE BOOL "" FORCE)
 set(VAMP_INSTALL_CPP_LIBRARY OFF CACHE BOOL "" FORCE)
 add_subdirectory("${VAMP_ROOT}" vamp EXCLUDE_FROM_ALL)
 
+# OR-Tools (Google's prebuilt C++ release, unpacked into /opt/ortools, or
+# ORTOOLS_ROOT) -- CP-SAT, SolveRoutes' default backend
+# (oracles/route_solver_cpsat.cpp). Its config looks for SCIP::libscip and,
+# not finding it, would load a SCIP of its own; the alias hands it the SCIP
+# above (the same 10.0 soname as the copy it ships).
+set(ORTOOLS_ROOT "/opt/ortools" CACHE PATH "OR-Tools C++ install")
+if(TARGET libscip AND NOT TARGET SCIP::libscip)
+    add_library(SCIP::libscip ALIAS libscip)
+endif()
+list(PREPEND CMAKE_PREFIX_PATH "${ORTOOLS_ROOT}")
+find_package(ortools CONFIG REQUIRED)
+# Its own object library, so OR-Tools' compile options and definitions
+# (-fwrapv, its USE_* flags) stay on the one file that includes it; _ext
+# only links it.
+add_library(route_cpsat OBJECT "src/ext/goc_mpc/oracles/route_solver_cpsat.cpp")
+set_target_properties(route_cpsat PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_features(route_cpsat PRIVATE cxx_std_20)
+target_link_libraries(route_cpsat PRIVATE ortools::ortools)
+
 #
 # _ext module stuff
 #
@@ -84,6 +103,7 @@ pybind11_add_module(_ext MODULE
     "src/ext/goc_mpc/vrp_waypoint_mpc.cpp"
     "src/ext/goc_mpc/oracles/collision_checker.cpp"
     "src/ext/goc_mpc/oracles/propagation_oracle.cpp"
+    "src/ext/goc_mpc/oracles/route_instance.cpp"
     "src/ext/goc_mpc/oracles/route_solver.cpp"
     "src/ext/goc_mpc/oracles/ur_analytic_ik.cpp"
     "src/ext/goc_mpc/oracles/variable_couplings.cpp"
@@ -100,6 +120,7 @@ pybind11_add_module(_ext MODULE
     "src/ext/goc_mpc/repulsive_refiner.cpp"
 )
 target_link_libraries(_ext PRIVATE drake::drake nanoflann::nanoflann proxsuite::proxsuite ${SCIP_LIBRARIES})
+target_link_libraries(_ext PRIVATE route_cpsat)
 target_include_directories(_ext PRIVATE ${SCIP_INCLUDE_DIRS})
 # VAMP's headers, and its SIMD flags on the one file that includes them. The
 # rest of the module keeps the default ISA (matching the prebuilt Drake); 16-
@@ -110,7 +131,8 @@ set_source_files_properties("src/ext/goc_mpc/oracles/vamp_environment.cpp" PROPE
     COMPILE_DEFINITIONS "EIGEN_MAX_ALIGN_BYTES=16")
 # Find libscip at runtime without LD_LIBRARY_PATH (e.g. from other venvs).
 get_filename_component(SCIP_LIBRARY_DIR "${SCIP_DIR}/../.." ABSOLUTE)
-set_target_properties(_ext PROPERTIES BUILD_RPATH "${SCIP_LIBRARY_DIR}" INSTALL_RPATH "${SCIP_LIBRARY_DIR}")
+set_target_properties(_ext PROPERTIES BUILD_RPATH "${SCIP_LIBRARY_DIR};${ORTOOLS_ROOT}/lib"
+                                      INSTALL_RPATH "${SCIP_LIBRARY_DIR};${ORTOOLS_ROOT}/lib")
 target_compile_definitions(_ext PRIVATE
     MODULE_NAME=_ext
     VERSION_INFO="${PY_FULL_VERSION}"

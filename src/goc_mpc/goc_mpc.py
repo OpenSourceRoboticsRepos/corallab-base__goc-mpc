@@ -23,6 +23,8 @@ from ._ext.goc_mpc import (
     InitializationRequest,
     AssignmentGuess,
     CandidateSet,
+    RouteBackend,
+    RouteSolverOptions,
     RouteSolution,
     solve_routes,
     VariableCoupling,

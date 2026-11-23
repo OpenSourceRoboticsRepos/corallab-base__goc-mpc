@@ -13,8 +13,9 @@
 // oracle and solves only the routing.
 //
 // Each solve asks the oracle for its guess over the remaining nodes (the
-// previous guess as its warm start), then solves the routing MILP over the
-// guess's feasible assignments (SolveRoutes): which assignment, and each
+// previous guess as its warm start), then solves the routing (SolveRoutes, by
+// CP-SAT or a MILP per route_solver, the last routing as its start) over the
+// guess's feasible assignments: which assignment, and each
 // agent's route through its nodes, with every configuration fixed at the
 // oracle's. Arcs cost the configurations' L1/L2 distance, or under
 // kMinMaxTravelTime/kAvgTravelTime agent j's ArcTravelTimeModel's travel
@@ -26,13 +27,13 @@
 // node it doesn't visit is interpolated per block in time between its
 // neighbouring visits (holding after its last), as GCSWaypointMPC does.
 // Solve() returns false when the oracle finds no feasible assignment or the
-// MILP fails.
+// routing fails.
 struct VRPWaypointMPC : public GraphWaypointMPC {
 	std::shared_ptr<InitializationOracle> _initialization_oracle;
 	// Per agent (travel-time objectives only).
 	std::vector<std::shared_ptr<ArcTravelTimeModel>> _travel_time_models;
 	double _length_weight;
-	double _mip_gap;
+	RouteSolverOptions _route_solver;
 	std::optional<InitialGuess> _initial_guess;
 	std::optional<RouteSolution> _route_solution;
 	std::vector<std::vector<int>> _routes;
@@ -44,7 +45,7 @@ struct VRPWaypointMPC : public GraphWaypointMPC {
 		       std::shared_ptr<InitializationOracle> initialization_oracle,
 		       WaypointObjective objective = WaypointObjective::kAvgL2,
 		       std::vector<std::shared_ptr<ArcTravelTimeModel>> travel_time_models = {},
-		       double length_weight = 0.0, double mip_gap = 1e-4);
+		       double length_weight = 0.0, RouteSolverOptions route_solver = {});
 
 	bool Solve(const std::vector<int>& remaining_vertices, const Eigen::VectorXd& x0) override;
 

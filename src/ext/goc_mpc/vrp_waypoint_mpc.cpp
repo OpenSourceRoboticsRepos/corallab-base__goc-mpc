@@ -22,10 +22,11 @@ bool IsMinMax(WaypointObjective o) {
 VRPWaypointMPC::VRPWaypointMPC(GraphOfConstraints& graph, std::vector<CubicConfigurationSpline> splines,
 			       std::shared_ptr<InitializationOracle> initialization_oracle, WaypointObjective objective,
 			       std::vector<std::shared_ptr<ArcTravelTimeModel>> travel_time_models, double length_weight,
-			       double mip_gap)
+			       RouteSolverOptions route_solver)
 	: GraphWaypointMPC(graph, std::move(splines), objective),
 	  _initialization_oracle(std::move(initialization_oracle)),
-	  _travel_time_models(std::move(travel_time_models)), _length_weight(length_weight), _mip_gap(mip_gap) {
+	  _travel_time_models(std::move(travel_time_models)), _length_weight(length_weight),
+	  _route_solver(route_solver) {
 	if (!_initialization_oracle) throw std::invalid_argument("VRPWaypointMPC: needs an initialization oracle");
 	if (IsTravelTime(objective) != !_travel_time_models.empty())
 		throw std::invalid_argument("VRPWaypointMPC: travel_time_models go with (only) a travel-time objective");
@@ -91,7 +92,8 @@ bool VRPWaypointMPC::Solve(const std::vector<int>& remaining_vertices, const Eig
 		request.previous_assignments = _var_assignments;
 		request.previous = _initial_guess ? &*_initial_guess : nullptr;
 		guess = _initialization_oracle->Initialize(request);
-		routes = SolveRoutes(g, *guess, x0, arc_cost, IsMinMax(_objective), _length_weight, _mip_gap);
+		routes = SolveRoutes(g, *guess, x0, arc_cost, IsMinMax(_objective), _length_weight, _route_solver,
+				     _route_solution && _route_solution->success ? &*_route_solution : nullptr);
 		if (routes.success) break;
 
 		int k = static_cast<int>(groups.size()) - 1;
