@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <map>
 #include <set>
 #include <string>
@@ -171,8 +173,10 @@ void AddCommittedAssignments(
 	const drake::solvers::MatrixXDecisionVariable& Assignments);
 
 // DAG ordering over the routing-node timestamps t_var: hard (structure
-// edges) t(u) <= t(v), or conditional (_conditional_ordering_map), enforced
-// only when its condition compiles to 1.
+// edges) t(u) + separation(u, v) <= t(v), or conditional
+// (_conditional_ordering_map), enforced only when its condition compiles to
+// 1. `separation` takes graph node ids; empty means 0. M_time must exceed
+// the timestamps' range plus the largest separation.
 void AddOrderingConstraints(
 	drake::solvers::MathematicalProgram& prog,
 	const GraphOfConstraints& graph,
@@ -181,7 +185,8 @@ void AddOrderingConstraints(
 	double M_time,
 	const drake::solvers::MatrixXDecisionVariable& Assignments,
 	const Eigen::VectorXi& previous_var_assignments,
-	const std::vector<drake::symbolic::Variable>& cond_binary_vars);
+	const std::vector<drake::symbolic::Variable>& cond_binary_vars,
+	const std::function<double(int, int)>& separation = {});
 
 // Assignment-variable constraints (add_variable_constraint /
 // add_variable_ineq_constraint), for variables present in this subgraph.

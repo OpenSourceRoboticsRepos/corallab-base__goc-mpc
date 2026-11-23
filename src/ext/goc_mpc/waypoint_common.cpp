@@ -645,7 +645,8 @@ void AddOrderingConstraints(MathematicalProgram& prog,
 			    double M_time,
 			    const MatrixXDecisionVariable& Assignments,
 			    const Eigen::VectorXi& previous_var_assignments,
-			    const std::vector<Variable>& cond_binary_vars) {
+			    const std::vector<Variable>& cond_binary_vars,
+			    const std::function<double(int, int)>& separation) {
 	const double kInf = std::numeric_limits<double>::infinity();
 	const auto ri = RoutingPresolve::ri;
 	auto add_ordering_constraint = [&](int u_node, int v_node,
@@ -678,21 +679,22 @@ void AddOrderingConstraints(MathematicalProgram& prog,
 			}
 			return;
 		}
+		const double sep = separation ? separation(u_node, v_node) : 0.0;
 		if (cond == nullptr) {
-			// Unconditional: hard ordering t(u) ≤ t(v)
+			// Unconditional: hard ordering t(u) + sep ≤ t(v)
 			prog.AddLinearConstraint(
 				Expression(t_var(ri(sg_u))) - Expression(t_var(ri(sg_v))),
-				-kInf, 0.0);
+				-kInf, -sep);
 		} else {
-			// Conditional: t(u) ≤ t(v) only when b_cond = 1
-			// Enforced as: t(u) - t(v) - M_time + M_time*b_cond ≤ 0
+			// Conditional: t(u) + sep ≤ t(v) only when b_cond = 1
+			// Enforced as: t(u) - t(v) - M_time + M_time*b_cond ≤ -sep
 			auto b_cond = CompileConditionToBinary(
 				prog, *cond, Assignments, subgraph,
 				previous_var_assignments, &graph, cond_binary_vars);
 			prog.AddLinearConstraint(
 				Expression(t_var(ri(sg_u))) - Expression(t_var(ri(sg_v)))
 				- M_time + M_time * Expression(b_cond),
-				-kInf, 0.0);
+				-kInf, -sep);
 		}
 	};
 

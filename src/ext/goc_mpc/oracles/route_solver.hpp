@@ -22,13 +22,17 @@ struct GraphOfConstraints;
 // configuration, the first option's that has the agent there. Per agent, a
 // route runs from the depot (its x0 configuration) through exactly the
 // nodes it visits (arc binaries, flow conservation), ending at a free sink. A
-// timestamp per node, shared by every agent visiting it, orders the routes:
-// each used arc moves strictly forward in time, and the graph's orderings
-// (hard, and conditional through the shared routing helpers) hold between
-// node times. Each agent's route costs the sum of its arcs' costs (arcs
-// into the sink cost nothing); the objective is the sum over agents, or with
-// min_max their maximum plus length_weight times the sum. Solved with
-// Drake's best available MILP solver (Gurobi when licensed).
+// timestamp per node, shared by every agent visiting it, schedules the
+// routes in the arcs' cost units (travel time under a travel-time arc cost):
+// a used arc a -> b puts t(b) at least the node dwell at a
+// (set_node_dwell) plus the arc's cost after t(a), and each of the graph's
+// orderings u -> v (hard, and conditional through the shared routing
+// helpers) puts t(v) at least u's dwell plus the edge's minimum time delta
+// (add_edge_min_tau_constraint) after t(u). Each agent's route costs the sum
+// of its arcs' costs (arcs into the sink cost nothing); the objective is the
+// sum over agents, or with min_max the makespan (the sink's timestamp, waits
+// included) plus length_weight times the sum. Solved with Drake's best
+// available MILP solver (Gurobi when licensed).
 struct RouteSolution {
 	bool success = false;
 	std::string solver;
@@ -44,9 +48,9 @@ struct RouteSolution {
 	// Sum of the agents' route costs, and each one's.
 	double cost = 0.0;
 	std::vector<double> agent_costs;
-	// Per row of nodes, its timestamp (routing order: depot 0; consecutive
-	// stops of a route at least 1 apart).
+	// Per row of nodes, its timestamp (depot 0), and the last route's finish.
 	std::vector<double> times;
+	double makespan = 0.0;
 	// The objective's value.
 	double objective = 0.0;
 	// Arc binaries in the MILP (one priced cost each).

@@ -127,24 +127,15 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	AddCommittedAssignments(prog, graph, subgraph, A);
 	AddAssignmentVariableConstraints(prog, graph, subgraph, A);
 
-	// Node timestamps (routing indices: depot 0, node sg + 1, sink n_V + 1).
+	// Per agent: arcs between the nodes it can visit, each priced (arcs into
+	// the sink cost nothing). Routing indices: depot 0, node sg + 1, sink
+	// n_V + 1.
 	const int n_N = n_V + 2;
-	const double M = n_N;
-	const VectorXDecisionVariable t = prog.NewContinuousVariables(n_N, "t");
-	prog.AddBoundingBoxConstraint(0.0, M, t);
-	prog.AddBoundingBoxConstraint(0.0, 0.0, t(0));
-	const std::vector<drake::symbolic::Variable> cond = AddConditionBinaryVars(prog, graph);
-	Eigen::VectorXi previous = Eigen::VectorXi::Constant(graph.num_variables, -1);
-	AddOrderingConstraints(prog, graph, subgraph, t, M, A, previous, cond);
-
-	// Per agent: arcs between the nodes it can visit, flow = its visits.
 	struct Arc {
 		int j, a, b;  // routing indices
 		double length;
 	};
-	std::vector<Arc> arcs;
-	std::vector<VectorXDecisionVariable> Z(n_A);
-	std::vector<Expression> agent_cost(n_A);
+	std::vector<std::vector<Arc>> agent_arcs(n_A);
 	for (int j = 0; j < n_A; ++j) {
 		const int d = graph.robot_ambient_dim(j);
 		const Eigen::VectorXd start = x0.segment(graph.agent_col_offset(j), d);
@@ -155,7 +146,7 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		std::vector<int> tails = can, heads = can;
 		tails.insert(tails.begin(), 0);
 		heads.push_back(n_N - 1);
-		std::vector<Arc> mine;
+		std::vector<Arc>& mine = agent_arcs[j];
 		for (int a : tails)
 			for (int b : heads)
 				if (a != b && presolve.arc_allowed(j, a, b)) mine.push_back({j, a, b, 0.0});
@@ -174,6 +165,39 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 				throw std::runtime_error(fmt::format("SolveRoutes: agent {}'s arc costs are malformed", j));
 			for (size_t r = 0; r < priced.size(); ++r) mine[priced[r]].length = c(r);
 		}
+	}
+
+	// Node timestamps, in the arcs' cost units: a used arc a -> b has
+	// t(b) >= t(a) + dwell(a) + duration, its cost (at least kMinStep, so
+	// zero-cost arcs still order their stops); an ordering u -> v has
+	// t(v) >= t(u) + dwell(u) + the edge's minimum time delta. `horizon`
+	// bounds every timestamp: each stop's costliest incoming arc and dwell,
+	// plus every delta.
+	constexpr double kMinStep = 1e-3;
+	auto dwell = [&](int ri) { return ri == 0 || ri == n_N - 1 ? 0.0 : graph.get_node_dwell(node_of[ri - 1]); };
+	std::vector<double> costliest_in(n_N, 0.0);
+	for (const auto& mine : agent_arcs)
+		for (const Arc& arc : mine) costliest_in[arc.b] = std::max(costliest_in[arc.b], std::max(arc.length, kMinStep));
+	double horizon = 1.0;
+	for (int ri = 1; ri < n_N; ++ri) horizon += costliest_in[ri] + dwell(ri);
+	for (const auto& [uv, delta] : graph.edge_to_min_tau_map) horizon += delta;
+	const double M = 2.0 * horizon;
+	const VectorXDecisionVariable t = prog.NewContinuousVariables(n_N, "t");
+	prog.AddBoundingBoxConstraint(0.0, horizon, t);
+	prog.AddBoundingBoxConstraint(0.0, 0.0, t(0));
+	const std::vector<drake::symbolic::Variable> cond = AddConditionBinaryVars(prog, graph);
+	const Eigen::VectorXi unassigned = Eigen::VectorXi::Constant(graph.num_variables, -1);
+	AddOrderingConstraints(prog, graph, subgraph, t, M, A, unassigned, cond, [&](int u, int v) {
+		const auto it = graph.edge_to_min_tau_map.find({u, v});
+		return graph.get_node_dwell(u) + (it == graph.edge_to_min_tau_map.end() ? 0.0 : it->second);
+	});
+
+	// Per agent: flow = its visits; a used arc moves forward by its duration.
+	std::vector<Arc> arcs;
+	std::vector<VectorXDecisionVariable> Z(n_A);
+	std::vector<Expression> agent_cost(n_A);
+	for (int j = 0; j < n_A; ++j) {
+		const std::vector<Arc>& mine = agent_arcs[j];
 		Z[j] = prog.NewBinaryVariables(mine.size(), fmt::format("Z_{}", j));
 		std::vector<Expression> in(n_N), outflow(n_N);
 		for (size_t k = 0; k < mine.size(); ++k) {
@@ -181,8 +205,8 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 			outflow[arc.a] += Expression(Z[j](k));
 			in[arc.b] += Expression(Z[j](k));
 			agent_cost[j] += arc.length * Z[j](k);
-			// A used arc moves strictly forward in time.
-			prog.AddLinearConstraint(Expression(t(arc.b)) - Expression(t(arc.a)) - 1.0 + M * (1.0 - Z[j](k)), 0.0,
+			const double step = dwell(arc.a) + (arc.b == n_N - 1 ? 0.0 : std::max(arc.length, kMinStep));
+			prog.AddLinearConstraint(Expression(t(arc.b)) - Expression(t(arc.a)) - step + M * (1.0 - Z[j](k)), 0.0,
 						 kInf);
 		}
 		prog.AddLinearEqualityConstraint(outflow[0], 1.0);
@@ -200,9 +224,9 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	Expression total;
 	for (const Expression& c : agent_cost) total += c;
 	if (min_max) {
-		const auto longest = prog.NewContinuousVariables<1>("longest")(0);
-		for (const Expression& c : agent_cost) prog.AddLinearConstraint(Expression(longest) - c, 0.0, kInf);
-		prog.AddLinearCost(Expression(longest) + length_weight * total);
+		// The makespan: every route ends at the sink, so t(sink) is the last
+		// agent's finish, waits for orderings and deltas included.
+		prog.AddLinearCost(Expression(t(n_N - 1)) + length_weight * total);
 	} else {
 		prog.AddLinearCost(total);
 	}
@@ -272,6 +296,7 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		first += z.size();
 	}
 	for (double c : out.agent_costs) out.cost += c;
+	out.makespan = result.GetSolution(t(n_N - 1));
 	out.times.assign(nodes.size(), std::numeric_limits<double>::quiet_NaN());
 	for (int sg = 0; sg < n_V; ++sg) out.times[row_of[sg]] = result.GetSolution(t(sg + 1));
 	std::vector<std::pair<double, int>> by_time;
@@ -285,8 +310,8 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	for (const auto& [time, node] : by_time) out.order.push_back(node);
 	std::vector<std::string> named;
 	for (const auto& [var, j] : out.assignments) named.push_back(fmt::format("var {} -> agent {}", var, j));
-	out.log.push_back(fmt::format("{}: {} options in {} group(s), {} arcs; chose [{}], cost {:.4f}", out.solver, F,
-				      n_groups, out.arcs, fmt::join(named, ", "), out.cost));
+	out.log.push_back(fmt::format("{}: {} options in {} group(s), {} arcs; chose [{}], cost {:.4f}, makespan {:.4f}",
+				      out.solver, F, n_groups, out.arcs, fmt::join(named, ", "), out.cost, out.makespan));
 	out.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	return out;
 }

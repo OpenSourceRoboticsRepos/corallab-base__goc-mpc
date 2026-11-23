@@ -636,6 +636,7 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_readonly("cost", &RouteSolution::cost)
                 .def_readonly("objective", &RouteSolution::objective)
                 .def_readonly("times", &RouteSolution::times)
+                .def_readonly("makespan", &RouteSolution::makespan)
                 .def_readonly("agent_costs", &RouteSolution::agent_costs)
                 .def_readonly("arcs", &RouteSolution::arcs)
                 .def_readonly("time", &RouteSolution::time)
