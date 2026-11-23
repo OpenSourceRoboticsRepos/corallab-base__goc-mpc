@@ -542,6 +542,16 @@ struct GraphOfConstraints {
 	// backtracking map
 	std::map<int, std::vector<int>> backtrack_map;
 
+	// Alternative nodes (add_alternatives): each group lists nodes of which
+	// exactly one is completed, in priority order. A waypoint solver that
+	// supports them plans the remaining graph with one member per group
+	// kept and the rest dropped, trying choices in priority order.
+	std::vector<std::vector<int>> alternative_groups;
+
+	// Repeat (add_repeat): completing a key node reopens its listed nodes and
+	// every member of its alternative group, releasing their commitments.
+	std::map<int, std::vector<int>> repeat_reopen;
+
 	// Assignment-commit registry. `commit_trigger_node_to_var` is a build-time
 	// declaration (see add_variable_commit): completing `node` should pin
 	// variable `var`'s resolved agent for as long as anything downstream still
@@ -985,6 +995,13 @@ struct GraphOfConstraints {
 
 	void add_backtrack_links(int edge_id, std::vector<int> backtrack_nodes);
 	void add_manual_backtrack_links(int edge_id, std::vector<int> backtrack_nodes);
+
+	// Declares `nodes` (two or more, each in no other group) alternatives:
+	// exactly one of them is completed, earlier entries preferred.
+	void add_alternatives(const std::vector<int>& nodes);
+	// Declares that completing `node` reopens `reopen` (and `node`'s
+	// alternative group, if any) -- see repeat_reopen.
+	void add_repeat(int node, const std::vector<int>& reopen);
 
 	// Declares that completing `node` should pin variable `var`'s resolved
 	// agent (see commit_trigger_node_to_var). Build-time only -- does not

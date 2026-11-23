@@ -188,6 +188,8 @@ void init_submodule_goc_mpc(py::module_& m) {
 		.def_readonly("object_col_offsets", &GraphOfConstraints::_object_col_offsets)
 		.def_readonly("unpassable_nodes", &GraphOfConstraints::unpassable_nodes)
 		.def_readonly("backtrack_map", &GraphOfConstraints::backtrack_map)
+		.def_readonly("alternative_groups", &GraphOfConstraints::alternative_groups)
+		.def_readonly("repeat_reopen", &GraphOfConstraints::repeat_reopen)
 		.def_readonly("phi_to_variable_map", &GraphOfConstraints::phi_to_variable_map)
 		.def_readonly("phi_to_static_assignment_map", &GraphOfConstraints::_phi_to_static_assignment_map)
 		// Node phi ids flagged add_constraint(..., routes=False) -- excluded
@@ -357,6 +359,8 @@ void init_submodule_goc_mpc(py::module_& m) {
 		.def("get_edge_phi_agent", &GraphOfConstraints::get_edge_phi_agent)
 		.def("add_backtrack_links", &GraphOfConstraints::add_backtrack_links)
 		.def("add_manual_backtrack_links", &GraphOfConstraints::add_manual_backtrack_links)
+		.def("add_alternatives", &GraphOfConstraints::add_alternatives, py::arg("nodes"))
+		.def("add_repeat", &GraphOfConstraints::add_repeat, py::arg("node"), py::arg("reopen"))
 		// ASSIGNMENT COMMIT  //////////////////////////////////////////
 		// Declares that completing `node` pins variable `var`'s resolved
 		// agent for as long as anything downstream still references it --
@@ -850,7 +854,9 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def("view_initial_guess", &VRPWaypointMPC::view_initial_guess,
                      py::return_value_policy::reference_internal)
                 .def("view_route_solution", &VRPWaypointMPC::view_route_solution,
-                     py::return_value_policy::reference_internal);
+                     py::return_value_policy::reference_internal)
+                // Remaining alternative nodes the last successful solve dropped.
+                .def("view_excluded_nodes", &VRPWaypointMPC::view_excluded_nodes);
 
         py::class_<LocalSolveRecord>(goc_mpc, "LocalSolveRecord")
                 .def_readonly("success", &LocalSolveRecord::success)

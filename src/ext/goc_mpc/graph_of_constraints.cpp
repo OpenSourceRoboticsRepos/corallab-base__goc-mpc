@@ -1055,6 +1055,31 @@ void GraphOfConstraints::add_manual_backtrack_links(int edge_id, std::vector<int
 	existing_nodes.erase(std::unique(existing_nodes.begin(), existing_nodes.end()), existing_nodes.end());
 }
 
+void GraphOfConstraints::add_alternatives(const std::vector<int>& nodes) {
+	if (nodes.size() < 2) throw std::invalid_argument("add_alternatives: needs at least two nodes");
+	for (size_t i = 0; i < nodes.size(); ++i) {
+		const int node = nodes[i];
+		if (node < 0 || node >= structure.num_nodes())
+			throw std::invalid_argument("add_alternatives: node " + std::to_string(node) + " is not in the graph");
+		if (std::find(nodes.begin(), nodes.begin() + i, node) != nodes.begin() + i)
+			throw std::invalid_argument("add_alternatives: node " + std::to_string(node) + " is listed twice");
+		for (const auto& group : alternative_groups)
+			if (std::find(group.begin(), group.end(), node) != group.end())
+				throw std::invalid_argument("add_alternatives: node " + std::to_string(node) +
+							    " is already in an alternative group");
+	}
+	alternative_groups.push_back(nodes);
+}
+
+void GraphOfConstraints::add_repeat(int node, const std::vector<int>& reopen) {
+	for (int n : reopen)
+		if (n < 0 || n >= structure.num_nodes())
+			throw std::invalid_argument("add_repeat: node " + std::to_string(n) + " is not in the graph");
+	if (node < 0 || node >= structure.num_nodes())
+		throw std::invalid_argument("add_repeat: node " + std::to_string(node) + " is not in the graph");
+	repeat_reopen[node] = reopen;
+}
+
 void GraphOfConstraints::add_variable_commit(int var, int node) {
 	commit_trigger_node_to_var[node] = var;
 }

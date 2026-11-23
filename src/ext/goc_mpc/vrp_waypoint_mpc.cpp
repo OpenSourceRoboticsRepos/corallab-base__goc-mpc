@@ -41,14 +41,6 @@ bool VRPWaypointMPC::Solve(const std::vector<int>& remaining_vertices, const Eig
 	BeginSolve(remaining_vertices, x0);
 	GraphOfConstraints& g = *_graph;
 
-	InitializationRequest request;
-	request.graph = &g;
-	request.nodes = remaining_vertices;
-	request.x0 = x0;
-	request.previous_assignments = _var_assignments;
-	request.previous = _initial_guess ? &*_initial_guess : nullptr;
-	InitialGuess guess = _initialization_oracle->Initialize(request);
-
 	ArcCost arc_cost = DistanceArcCost(_objective == WaypointObjective::kMinMaxL1 ||
 					   _objective == WaypointObjective::kAvgL1);
 	if (IsTravelTime(_objective)) {
@@ -66,13 +58,58 @@ bool VRPWaypointMPC::Solve(const std::vector<int>& remaining_vertices, const Eig
 			return std::get<0>(model.Linearize(from.leftCols(m), to.leftCols(m)));
 		};
 	}
-	RouteSolution routes = SolveRoutes(g, guess, x0, arc_cost, IsMinMax(_objective), _length_weight, _mip_gap);
+	// Alternative groups with two or more members still remaining: plan with
+	// one member of each kept, trying the choices in priority order (the
+	// first group's choice varies slowest) and keeping the first that routes.
+	auto remains = [&](int n) {
+		return std::find(remaining_vertices.begin(), remaining_vertices.end(), n) != remaining_vertices.end();
+	};
+	std::vector<std::vector<int>> groups;
+	for (const auto& group : g.alternative_groups) {
+		std::vector<int> live;
+		for (int n : group)
+			if (remains(n)) live.push_back(n);
+		if (live.size() >= 2) groups.push_back(std::move(live));
+	}
+	std::vector<size_t> choice(groups.size(), 0);
+	std::vector<int> active;
+	std::optional<InitialGuess> guess;
+	RouteSolution routes;
+	for (;;) {
+		std::set<int> drop;
+		for (size_t k = 0; k < groups.size(); ++k)
+			for (size_t i = 0; i < groups[k].size(); ++i)
+				if (i != choice[k]) drop.insert(groups[k][i]);
+		active.clear();
+		for (int v : remaining_vertices)
+			if (!drop.contains(v)) active.push_back(v);
+
+		InitializationRequest request;
+		request.graph = &g;
+		request.nodes = active;
+		request.x0 = x0;
+		request.previous_assignments = _var_assignments;
+		request.previous = _initial_guess ? &*_initial_guess : nullptr;
+		guess = _initialization_oracle->Initialize(request);
+		routes = SolveRoutes(g, *guess, x0, arc_cost, IsMinMax(_objective), _length_weight, _mip_gap);
+		if (routes.success) break;
+
+		int k = static_cast<int>(groups.size()) - 1;
+		for (; k >= 0; --k) {
+			if (++choice[k] < groups[k].size()) break;
+			choice[k] = 0;
+		}
+		if (k < 0) break;  // every choice tried
+	}
 	_initial_guess = std::move(guess);
 	_route_solution = routes;
 	if (!routes.success) {
 		_last_solve_time = _timer.Tick();
 		return false;
 	}
+	_excluded_nodes.clear();
+	for (int v : remaining_vertices)
+		if (std::find(active.begin(), active.end(), v) == active.end()) _excluded_nodes.push_back(v);
 
 	// Assignments.
 	for (int i = 0; i < g.num_phis; ++i) {
@@ -89,8 +126,8 @@ bool VRPWaypointMPC::Solve(const std::vector<int>& remaining_vertices, const Eig
 	const std::vector<int>& nodes = routes.nodes;
 	auto row = [&](int node) { return static_cast<int>(std::find(nodes.begin(), nodes.end(), node) - nodes.begin()); };
 	_t_by_node_id.setZero();
-	for (int v : remaining_vertices) _t_by_node_id(v) = routes.times[row(v)];
-	for (int v : remaining_vertices)
+	for (int v : active) _t_by_node_id(v) = routes.times[row(v)];
+	for (int v : active)
 		for (int o = 0; o < g.num_objects; ++o) {
 			const int off = g.object_col_offset(o), d = g.object_ambient_dim(o);
 			_waypoints.row(v).segment(off, d) = routes.X.row(row(v)).segment(off, d);
@@ -111,7 +148,7 @@ bool VRPWaypointMPC::Solve(const std::vector<int>& remaining_vertices, const Eig
 			}
 		}
 		if (pts.size() == 1) {
-			for (int v : remaining_vertices)
+			for (int v : active)
 				if (!visited.contains(v)) _waypoints.row(v).segment(off, d) = pts[0];
 			continue;
 		}
@@ -121,7 +158,7 @@ bool VRPWaypointMPC::Solve(const std::vector<int>& remaining_vertices, const Eig
 		for (size_t k = 0; k < pts.size(); ++k) P.row(k) = pts[k];
 		interp.set(P, Eigen::MatrixXd::Zero(pts.size(), interp.tan_dim_),
 			   Eigen::Map<const Eigen::VectorXd>(times.data(), times.size()));
-		for (int v : remaining_vertices)
+		for (int v : active)
 			if (!visited.contains(v)) _waypoints.row(v).segment(off, d) = interp.eval(_t_by_node_id(v)).q_ambient;
 	}
 	_last_solve_time = _timer.Tick();

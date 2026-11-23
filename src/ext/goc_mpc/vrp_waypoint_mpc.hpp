@@ -36,6 +36,9 @@ struct VRPWaypointMPC : public GraphWaypointMPC {
 	std::optional<InitialGuess> _initial_guess;
 	std::optional<RouteSolution> _route_solution;
 	std::vector<std::vector<int>> _routes;
+	// Remaining alternative nodes (GraphOfConstraints::alternative_groups)
+	// the last successful solve dropped.
+	std::vector<int> _excluded_nodes;
 
 	VRPWaypointMPC(GraphOfConstraints& graph, std::vector<CubicConfigurationSpline> splines,
 		       std::shared_ptr<InitializationOracle> initialization_oracle,
@@ -49,4 +52,5 @@ struct VRPWaypointMPC : public GraphWaypointMPC {
 	// The last solve's oracle guess and routing solution (null before any).
 	const InitialGuess* view_initial_guess() const { return _initial_guess ? &*_initial_guess : nullptr; }
 	const RouteSolution* view_route_solution() const { return _route_solution ? &*_route_solution : nullptr; }
+	const std::vector<int>& view_excluded_nodes() const { return _excluded_nodes; }
 };

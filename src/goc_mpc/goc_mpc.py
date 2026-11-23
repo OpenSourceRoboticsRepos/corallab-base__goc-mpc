@@ -437,6 +437,11 @@ class GraphOfConstraintsMPC():
                 f"{type(self.waypoint_mpc).__name__} does not support activatable "
                 "phis (add_constraint(..., active_param=)) -- use the evolutionary "
                 "or dp_master waypoint solver")
+        if ((graph.alternative_groups or graph.repeat_reopen)
+                and not isinstance(self.waypoint_mpc, _VRPWaypointMPC)):
+            raise NotImplementedError(
+                f"{type(self.waypoint_mpc).__name__} does not support alternative nodes "
+                "(add_alternatives) or repeats (add_repeat) -- use VRPWaypointMPC")
         if timing_mpc is not None:
             # caller is responsible for having constructed timing_mpc with
             # splines built from the same spec/agent count as this
@@ -537,6 +542,13 @@ class GraphOfConstraintsMPC():
         for node in self._frontier_nodes():
             if node in self.graph.unpassable_nodes or node not in self.remaining_phases:
                 continue
+            # The frontier comes from the last timing solve, so right after a
+            # backtrack it can still name a node whose predecessors were just
+            # reopened; it must not pass before they do.
+            if self._has_open_predecessor(node):
+                logger.debug("Did not complete %s -- a predecessor is still remaining",
+                             self.graph.get_node_name(node))
+                continue
             # A node cannot be passed while any of its phis is switched off
             # (add_constraint(..., active_param=)): the subset that IS active
             # may already hold, but the node is not done until all of it does.
@@ -559,6 +571,39 @@ class GraphOfConstraintsMPC():
             changed = True
         return changed
 
+    def _active_phases(self) -> list:
+        """`remaining_phases` minus the alternative nodes the last waypoint
+        solve dropped (`add_alternatives`) -- what the timing solve plans and
+        the running/hold checks enforce."""
+        view = getattr(self.waypoint_mpc, "view_excluded_nodes", None)
+        excluded = set(view()) if view is not None else set()
+        return [node for node in self.remaining_phases if node not in excluded]
+
+    def _alternatives_of(self, node) -> list:
+        for group in self.graph.alternative_groups:
+            if node in group:
+                return list(group)
+        return []
+
+    def _reopen(self, node) -> None:
+        """Puts a completed node back into `remaining_phases`, releasing its
+        commitment and any hold it started -- what a backtrack does per node."""
+        self.completed_phases -= {node}
+        if node not in self.remaining_phases:
+            self.remaining_phases.append(node)
+        self._maybe_clear_commit(node)
+        self._maybe_clear_holds(node)
+
+    def _has_open_predecessor(self, node) -> bool:
+        """Whether some node still in `remaining_phases` has an
+        unconditional structure edge into `node`. Conditional edges
+        (`add_edge(u, v, cond)`) are not counted."""
+        for u in self.remaining_phases:
+            for edge in self.graph.structure.neighbors(u):
+                if edge.to == node and isinstance(edge.label, bool) and edge.label:
+                    return True
+        return False
+
     def complete_node(self, node, x) -> None:
         """Marks `node` complete against the live state `x`, with the
         bookkeeping a completion carries (grasp changes, committing its
@@ -574,6 +619,21 @@ class GraphOfConstraintsMPC():
         self._maybe_commit(node, self.waypoint_mpc.view_var_assignments())
         self._maybe_start_holds(node, x)
         self._maybe_end_holds(node)
+
+        group = self._alternatives_of(node)
+        if node in self.graph.repeat_reopen:
+            # Run the loop again: reopen the listed nodes and the whole
+            # alternative group, this node included.
+            for other in self.graph.repeat_reopen[node] + group:
+                self._reopen(other)
+            logger.info("Repeating from %s: reopened %s", self.graph.get_node_name(node),
+                        [self.graph.get_node_name(n) for n in self.graph.repeat_reopen[node] + group])
+        else:
+            # The group's other members will never be completed.
+            for other in group:
+                if other != node and other in self.remaining_phases:
+                    self.remaining_phases.remove(other)
+                    self._maybe_end_holds(other)
 
     def poll(self, x) -> tuple[bool, bool]:
         """Cheap, solve-free progression/backtracking check against the
@@ -700,7 +760,7 @@ class GraphOfConstraintsMPC():
             # fix) did not resolve the oscillation this exists to fix, this
             # second call site was the missing half.
             v0_for_spline = self._blend_velocity_for_spline_fit(x_dot)
-            success = self.timing_mpc.solve(x, v0_for_spline, self.remaining_phases, waypoints, var_assignments, t_by_node)
+            success = self.timing_mpc.solve(x, v0_for_spline, self._active_phases(), waypoints, var_assignments, t_by_node)
             if success:
                 self.timing_mpc.fill_cubic_splines(self.last_cycle_splines, x, v0_for_spline)
                 if self._collision_refiner is not None:
@@ -835,7 +895,7 @@ class GraphOfConstraintsMPC():
             while remaining_phases_changed:
                 remaining_phases_changed = False
 
-                for (u_node, v_node), edge_phi_id in self.graph.get_next_edge_phis(self.remaining_phases).items():
+                for (u_node, v_node), edge_phi_id in self.graph.get_next_edge_phis(self._active_phases()).items():
                     if not self.graph.evaluate_edge_phi(edge_phi_id, x, self.last_cycle_var_assignments, 0.00):
                         logger.warning("Violated path constraint on %s->%s (edge phi id: %d)! backtracking.",
                                        self.graph.get_node_name(u_node), self.graph.get_node_name(v_node), edge_phi_id)
@@ -868,7 +928,7 @@ class GraphOfConstraintsMPC():
                 # constraint (formerly add_holding_box + add_manual_
                 # backtrack_links) just to detect a dropped/slipped grasp --
                 # backtrack straight to the hold's own u_node instead.
-                for hold_id, hold in self.graph.get_current_holds(self.remaining_phases).items():
+                for hold_id, hold in self.graph.get_current_holds(self._active_phases()).items():
                     if self._hold_violated(hold_id, hold, x):
                         logger.warning("Violated hold on %s->%s (hold id: %d)! backtracking.",
                                        self.graph.get_node_name(hold.u_node), self.graph.get_node_name(hold.v_node), hold_id)
