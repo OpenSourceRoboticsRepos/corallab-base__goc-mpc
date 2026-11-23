@@ -192,6 +192,61 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		return graph.get_node_dwell(u) + (it == graph.edge_to_min_tau_map.end() ? 0.0 : it->second);
 	});
 
+	// Same-agent orderings: when every option visiting u and v (one coupling
+	// group) has one agent at both, that agent travels from u to v in
+	// between, so t(v) - t(u) >= dwell(u) + the chosen option's agent's
+	// shortest u -> v path over its priced arcs. A valid inequality: it puts
+	// the travel along a chain of such orderings into the LP bound, which the
+	// arc rows' big-M lose.
+	{
+		std::vector<Eigen::MatrixXd> sp(n_A, Eigen::MatrixXd::Constant(n_N, n_N, kInf));
+		for (int j = 0; j < n_A; ++j) {
+			Eigen::MatrixXd& D = sp[j];
+			for (int ri = 0; ri < n_N; ++ri) D(ri, ri) = 0.0;
+			for (const Arc& arc : agent_arcs[j])
+				if (arc.b != n_N - 1)
+					D(arc.a, arc.b) = std::min(D(arc.a, arc.b), dwell(arc.a) + std::max(arc.length, kMinStep));
+			for (int k = 0; k < n_N; ++k)
+				for (int a2 = 0; a2 < n_N; ++a2)
+					if (D(a2, k) < kInf)
+						for (int b2 = 0; b2 < n_N; ++b2) D(a2, b2) = std::min(D(a2, b2), D(a2, k) + D(k, b2));
+		}
+		// The one agent option f puts at sg, or -1 (none, or several).
+		auto sole_agent = [&](int f, int sg) {
+			int who = -1;
+			for (int j = 0; j < n_A; ++j)
+				if (visits[f][j][sg]) {
+					if (who >= 0) return -2;
+					who = j;
+				}
+			return who;
+		};
+		int added = 0;
+		for (const auto& edge : subgraph.structure.edges()) {
+			const int su = subgraph.subgraph_id(edge.u), sv = subgraph.subgraph_id(edge.e->to);
+			if (su < 0 || sv < 0) continue;
+			int group = -1;
+			bool ok = true;
+			Expression travel;
+			for (int f = 0; f < F && ok; ++f) {
+				const int ju = sole_agent(f, su), jv = sole_agent(f, sv);
+				if (ju == -1 && jv == -1) continue;            // option covers neither
+				ok = ju >= 0 && ju == jv && (group < 0 || group == choices[f].group);
+				group = choices[f].group;
+				if (ok) {
+					// The path leaves u (its dwell counted once, below).
+					const double path = sp[ju](su + 1, sv + 1) - dwell(su + 1);
+					ok = path < kInf;
+					travel += std::max(path, 0.0) * Expression(s(f));
+				}
+			}
+			if (!ok || group < 0) continue;
+			prog.AddLinearConstraint(Expression(t(sv + 1)) - Expression(t(su + 1)) - travel, dwell(su + 1), kInf);
+			++added;
+		}
+		out.log.push_back(fmt::format("{} same-agent ordering rows", added));
+	}
+
 	// Per agent: flow = its visits; a used arc moves forward by its duration.
 	std::vector<Arc> arcs;
 	std::vector<VectorXDecisionVariable> Z(n_A);
@@ -225,7 +280,19 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	for (const Expression& c : agent_cost) total += c;
 	if (min_max) {
 		// The makespan: every route ends at the sink, so t(sink) is the last
-		// agent's finish, waits for orderings and deltas included.
+		// agent's finish, waits for orderings and deltas included. It is at
+		// least each agent's own route duration (travel and dwells), a valid
+		// inequality the arc rows' big-M relaxation loses.
+		size_t first_arc = 0;
+		for (int j = 0; j < n_A; ++j) {
+			Expression busy;
+			for (size_t k = 0; k < agent_arcs[j].size(); ++k) {
+				const Arc& arc = agent_arcs[j][k];
+				busy += (dwell(arc.a) + (arc.b == n_N - 1 ? 0.0 : std::max(arc.length, kMinStep))) * Z[j](k);
+			}
+			first_arc += agent_arcs[j].size();
+			prog.AddLinearConstraint(Expression(t(n_N - 1)) - busy, 0.0, kInf);
+		}
 		prog.AddLinearCost(Expression(t(n_N - 1)) + length_weight * total);
 	} else {
 		prog.AddLinearCost(total);
