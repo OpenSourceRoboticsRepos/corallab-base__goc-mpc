@@ -552,6 +552,11 @@ struct GraphOfConstraints {
 	// every member of its alternative group, releasing their commitments.
 	std::map<int, std::vector<int>> repeat_reopen;
 
+	// Park poses (set_agent_park): agent -> (ambient configuration, speed).
+	// An agent with no nodes in a timing solve heads there instead of
+	// holding its current configuration.
+	std::map<int, std::pair<Eigen::VectorXd, double>> agent_park;
+
 	// Assignment-commit registry. `commit_trigger_node_to_var` is a build-time
 	// declaration (see add_variable_commit): completing `node` should pin
 	// variable `var`'s resolved agent for as long as anything downstream still
@@ -1002,6 +1007,10 @@ struct GraphOfConstraints {
 	// Declares that completing `node` reopens `reopen` (and `node`'s
 	// alternative group, if any) -- see repeat_reopen.
 	void add_repeat(int node, const std::vector<int>& reopen);
+	// While `agent` has no remaining nodes, its spline runs in a straight
+	// ambient-space line from its current configuration to `q` (taking
+	// max |q - x| / `speed` seconds, at least one), instead of holding still.
+	void set_agent_park(int agent, const Eigen::VectorXd& q, double speed = 0.5);
 
 	// Declares that completing `node` should pin variable `var`'s resolved
 	// agent (see commit_trigger_node_to_var). Build-time only -- does not

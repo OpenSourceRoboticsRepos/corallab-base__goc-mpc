@@ -1080,6 +1080,17 @@ void GraphOfConstraints::add_repeat(int node, const std::vector<int>& reopen) {
 	repeat_reopen[node] = reopen;
 }
 
+void GraphOfConstraints::set_agent_park(int agent, const Eigen::VectorXd& q, double speed) {
+	if (agent < 0 || agent >= num_agents)
+		throw std::invalid_argument("set_agent_park: agent " + std::to_string(agent) + " is not in the graph");
+	if (q.size() != robot_ambient_dim(agent))
+		throw std::invalid_argument("set_agent_park: agent " + std::to_string(agent) + "'s configuration has " +
+					    std::to_string(robot_ambient_dim(agent)) + " entries, got " +
+					    std::to_string(q.size()));
+	if (!(speed > 0.0)) throw std::invalid_argument("set_agent_park: speed must be > 0");
+	agent_park[agent] = {q, speed};
+}
+
 void GraphOfConstraints::add_variable_commit(int var, int node) {
 	commit_trigger_node_to_var[node] = var;
 }

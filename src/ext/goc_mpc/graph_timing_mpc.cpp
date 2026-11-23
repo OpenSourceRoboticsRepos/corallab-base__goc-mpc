@@ -1082,11 +1082,19 @@ void GraphTimingMPC::fill_cubic_splines(std::vector<CubicConfigurationSpline*>& 
 
 			splines[i]->set(wps_i, vs_i, times_i);
 		} else {
-			// Dummy spline that stays at x0, and comes to a stop after 1 second.
+			// No nodes: a spline that stays at x0 and comes to a stop after 1
+			// second -- or, with a park pose (set_agent_park), runs straight
+			// to it at the park speed.
 			Eigen::VectorXd x0_i = x0.segment(a_offset[i], a_d);
+			Eigen::VectorXd end_i = x0_i;
+			double duration = 1.0;
+			if (const auto park = _graph->agent_park.find(i); park != _graph->agent_park.end()) {
+				end_i = park->second.first;
+				duration = std::max(1.0, (end_i - x0_i).cwiseAbs().maxCoeff() / park->second.second);
+			}
 			Eigen::MatrixXd wps_i(2, a_d);
 			wps_i.row(0) = x0_i;
-			wps_i.row(1) = x0_i;
+			wps_i.row(1) = end_i;
 
 			Eigen::VectorXd v0_i = v0.segment(t_offset[i], t_d);
 			Eigen::MatrixXd vs_i(2, t_d);
@@ -1094,7 +1102,7 @@ void GraphTimingMPC::fill_cubic_splines(std::vector<CubicConfigurationSpline*>& 
 			vs_i.row(1).setZero();
 
 			Eigen::VectorXd times_i(2);
-			times_i << 0.0, 1.0;
+			times_i << 0.0, duration;
 
 			// Drop any mask left over from an earlier, longer cycle -- its
 			// row count no longer matches and set() would throw.

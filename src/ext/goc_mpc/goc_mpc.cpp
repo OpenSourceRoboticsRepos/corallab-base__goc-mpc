@@ -361,6 +361,9 @@ void init_submodule_goc_mpc(py::module_& m) {
 		.def("add_manual_backtrack_links", &GraphOfConstraints::add_manual_backtrack_links)
 		.def("add_alternatives", &GraphOfConstraints::add_alternatives, py::arg("nodes"))
 		.def("add_repeat", &GraphOfConstraints::add_repeat, py::arg("node"), py::arg("reopen"))
+		.def("set_agent_park", &GraphOfConstraints::set_agent_park, py::arg("agent"), py::arg("q"),
+		     py::arg("speed") = 0.5)
+		.def_readonly("agent_park", &GraphOfConstraints::agent_park)
 		// ASSIGNMENT COMMIT  //////////////////////////////////////////
 		// Declares that completing `node` pins variable `var`'s resolved
 		// agent for as long as anything downstream still references it --
