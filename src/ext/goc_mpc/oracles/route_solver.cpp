@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -276,6 +277,38 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		}
 		arcs.insert(arcs.end(), mine.begin(), mine.end());
 	}
+	// GOC_MPC_ROUTE_INSTANCE=<path>: write the routing instance there as JSON
+	// (routing indices: depot 0, node sg + 1, sink n_V + 1), for solving it
+	// with other solvers.
+	if (const char* path = std::getenv("GOC_MPC_ROUTE_INSTANCE"); path != nullptr && *path) {
+		std::FILE* fp = std::fopen(path, "w");
+		if (fp == nullptr) throw std::runtime_error(fmt::format("SolveRoutes: can't write {}", path));
+		std::vector<double> dwells(n_N);
+		for (int ri = 0; ri < n_N; ++ri) dwells[ri] = dwell(ri);
+		fmt::print(fp, "{{\"n_agents\": {}, \"n_routing\": {}, \"min_step\": {}, \"node_of\": [{}], \"dwell\": [{}],\n",
+			   n_A, n_N, kMinStep, fmt::join(node_of, ", "), fmt::join(dwells, ", "));
+		fmt::print(fp, " \"options\": [\n");
+		for (int f = 0; f < F; ++f) {
+			std::vector<std::string> asg, vis;
+			for (const auto& [var, j] : choices[f].guess->assignments) asg.push_back(fmt::format("\"{}\": {}", var, j));
+			for (int j = 0; j < n_A; ++j) {
+				std::vector<int> v;
+				for (int sg = 0; sg < n_V; ++sg)
+					if (visits[f][j][sg]) v.push_back(sg + 1);
+				vis.push_back(fmt::format("[{}]", fmt::join(v, ", ")));
+			}
+			fmt::print(fp, "  {{\"group\": {}, \"assignments\": {{{}}}, \"visits\": [{}]}}{}\n", choices[f].group,
+				   fmt::join(asg, ", "), fmt::join(vis, ", "), f + 1 < F ? "," : "");
+		}
+		fmt::print(fp, " ],\n \"arcs\": [\n");
+		for (int j = 0; j < n_A; ++j) {
+			std::vector<std::string> a;
+			for (const Arc& arc : agent_arcs[j]) a.push_back(fmt::format("[{}, {}, {}]", arc.a, arc.b, arc.length));
+			fmt::print(fp, "  [{}]{}\n", fmt::join(a, ", "), j + 1 < n_A ? "," : "");
+		}
+		fmt::print(fp, " ]}}\n");
+		std::fclose(fp);
+	}
 	Expression total;
 	for (const Expression& c : agent_cost) total += c;
 	if (min_max) {
@@ -301,7 +334,14 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	drake::solvers::SolverOptions options;
 	options.SetOption(drake::solvers::GurobiSolver::id(), "MIPGap", mip_gap);
 	options.SetOption(drake::solvers::GurobiSolver::id(), "OutputFlag", 0);
+	// GOC_MPC_ROUTE_GUROBI_LOG=<path>: append Gurobi's log of every routing solve there.
+	if (const char* log_path = std::getenv("GOC_MPC_ROUTE_GUROBI_LOG"); log_path != nullptr && *log_path) {
+		options.SetOption(drake::solvers::GurobiSolver::id(), "OutputFlag", 1);
+		options.SetOption(drake::solvers::GurobiSolver::id(), "LogFile", std::string(log_path));
+	}
+	const auto built = std::chrono::steady_clock::now();
 	const auto result = drake::solvers::Solve(prog, std::nullopt, options);
+	const auto solved = std::chrono::steady_clock::now();
 	out.solver = result.get_solver_id().name();
 	out.arcs = static_cast<int>(arcs.size());
 	if (!result.is_success()) {
@@ -377,8 +417,14 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 	for (const auto& [time, node] : by_time) out.order.push_back(node);
 	std::vector<std::string> named;
 	for (const auto& [var, j] : out.assignments) named.push_back(fmt::format("var {} -> agent {}", var, j));
-	out.log.push_back(fmt::format("{}: {} options in {} group(s), {} arcs; chose [{}], cost {:.4f}, makespan {:.4f}",
-				      out.solver, F, n_groups, out.arcs, fmt::join(named, ", "), out.cost, out.makespan));
+	out.log.push_back(fmt::format("{}: {} options in {} group(s), {} arcs; chose [{}], cost {:.4f}, makespan {:.4f}; built in {:.1f} ms, "
+				      "solved in {:.1f} ms (optimizer {:.1f} ms)",
+				      out.solver, F, n_groups, out.arcs, fmt::join(named, ", "), out.cost, out.makespan,
+				      1e3 * std::chrono::duration<double>(built - t0).count(),
+				      1e3 * std::chrono::duration<double>(solved - built).count(),
+				      result.get_solver_id() == drake::solvers::GurobiSolver::id()
+					      ? 1e3 * result.get_solver_details<drake::solvers::GurobiSolver>().optimizer_time
+					      : std::numeric_limits<double>::quiet_NaN()));
 	out.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	return out;
 }
