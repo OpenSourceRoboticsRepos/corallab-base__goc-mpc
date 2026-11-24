@@ -133,10 +133,9 @@ double ComputeSignedViolation(const std::vector<BlockResidualGroup>& groups,
 // contract directly; merged into one function (rather than one per family)
 // so a formula referencing both a link's position and rotation only calls
 // the (possibly Python) fk_fn once per link, not twice. Called only from the
-// two Evaluate* functions below (the *runtime* evaluator -- the JAX
-// evolutionary solver resolves these placeholders itself, directly in
-// Python, and MILPWaypointMPC's compiler path raises via
-// RequireFullySubstituted instead of ever reaching this).
+// two Evaluate* functions below (the *runtime* evaluator -- MILPWaypointMPC's
+// compiler path raises via RequireFullySubstituted instead of ever reaching
+// this).
 void InsertAgentLinkPoseEnv(const GraphOfConstraints& graph,
                             const drake::symbolic::Formula& formula,
                             const Eigen::VectorXd& x,
@@ -231,12 +230,11 @@ void AddBigMGatedFormula(drake::solvers::MathematicalProgram& prog,
 // cover -- the case for a formula referencing agent_link_pos(...)/
 // agent_link_rot(...) (see GraphOfConstraints::agent_link_pos/
 // agent_link_rot), which none of this file's Substitution maps populate
-// (MILP's drake::symbolic::Formula has no way to represent arbitrary/
-// JAX-only forward kinematics; only the JAX evolutionary solver's spec.py
-// can resolve that placeholder, by calling the registered fk_fn directly in
-// Python). Without this check, an unresolved placeholder would instead
-// surface much later as an opaque Drake failure deep inside
-// MathematicalProgram::AddConstraint.
+// (MILP's linear program has no way to represent arbitrary forward
+// kinematics; GCSWaypointMPC substitutes the registered symbolic FK before
+// calling this, except on a relational edge constraint). Without this
+// check, an unresolved placeholder would instead surface much later as an
+// opaque Drake failure deep inside MathematicalProgram::AddConstraint.
 void RequireFullySubstituted(const drake::symbolic::Formula& formula,
                              const drake::symbolic::Substitution& sub) {
 	for (const auto& var : formula.GetFreeVariables()) {
@@ -246,9 +244,9 @@ void RequireFullySubstituted(const drake::symbolic::Formula& formula,
 			"variable '{}' -- this is almost certainly an agent_link_pos / "
 			"agent_link_rot (or its assignable var_agent_link_pos / "
 			"var_agent_link_rot) forward-kinematics placeholder, which "
-			"drake::symbolic::Formula has no way to represent. Use the JAX "
-			"evolutionary solver (EvolutionaryWaypointSolver) for a graph with "
-			"FK-based constraints instead.",
+			"this solver doesn't support here. GCSWaypointMPC and SCIPWaypointMPC "
+			"compile one in a node constraint when its agent has a symbolic FK "
+			"(set_robot_fk's symbolic_fk_fn).",
 			var.get_name()));
 	}
 }

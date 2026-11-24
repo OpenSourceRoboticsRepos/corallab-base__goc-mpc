@@ -232,9 +232,8 @@ def check_end_to_end():
 
 
 class _StubWaypointMPC:
-    """Just enough of GraphWaypointMPC's protocol for _solve_for_timing --
-    duck-typed the same way an EvolutionaryWaypointSolver is (see
-    GraphOfConstraintsMPC's own waypoint_mpc= doc comment) -- so this check
+    """Just enough of GraphWaypointMPC's protocol for _solve_for_timing,
+    duck-typed (GraphOfConstraintsMPC takes any waypoint_mpc=), so this check
     exercises the REAL GraphOfConstraintsMPC.collision_refinement wiring
     (constructor + _solve_for_timing) without needing a licensed MILP
     solver just to resolve an already-known, hand-pinned waypoint matrix."""

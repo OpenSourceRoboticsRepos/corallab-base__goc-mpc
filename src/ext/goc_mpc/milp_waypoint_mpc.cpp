@@ -1219,9 +1219,9 @@ GraphWaypointProblem BuildGraphWaypointProblem(
 				if (sg_u14 >= 0)
 					throw std::runtime_error(fmt::format(
 						"MILPWaypointMPC: rigid hold {}: its pick-up node {} hasn't passed, so the "
-						"grasp transform is still a decision and the carry bilinear. Until then, "
-						"use the evolutionary waypoint solver, or constrain a known grasp "
-						"transform at both nodes without rigid=True.", hold_id, hold.u_node));
+						"grasp transform is still a decision and the carry bilinear, which this "
+						"solver doesn't support. Until then, constrain a known grasp transform "
+						"at both nodes without rigid=True.", hold_id, hold.u_node));
 
 				const std::vector<int> holders = PossibleHolders(*graph, hold);
 				for (int j : holders) {

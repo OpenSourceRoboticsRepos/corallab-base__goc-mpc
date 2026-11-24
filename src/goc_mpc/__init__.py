@@ -4,6 +4,10 @@ Graph-of-Constraints Python Module
 
 __version__ = "0.9.2"
 
+# The bindings return drake::symbolic objects (agent_q, object_q, ...);
+# pybind converts them only once pydrake.symbolic has registered the types.
+import pydrake.symbolic  # noqa: F401
+
 from .goc_mpc import (
     GraphOfConstraints,
     GraphOfConstraintsMPC,
@@ -45,7 +49,3 @@ from .goc_mpc import (
     agent_workspace_tracks,
 )
 from .fields import AgentField
-try:
-    from .evolutionary_waypoint_solver import EvolutionaryWaypointSolver, build_graph_ordering_problem
-except ModuleNotFoundError:
-    print("Unable to import EvolutionaryWaypointSolver")

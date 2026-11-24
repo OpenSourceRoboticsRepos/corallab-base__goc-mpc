@@ -917,8 +917,7 @@ GCSWaypointProblem BuildGCSWaypointProblem(
 	// other node, conditional on the holder actually being there.
 	//
 	// The holder's end effector is its symbolic FK for link "ee" when it has
-	// one (as the evolutionary solver's holds use its registered "ee" FK),
-	// and otherwise a free body's leading position columns. An FK holder's
+	// one, and otherwise a free body's leading position columns. An FK holder's
 	// end effector at a vertex is a variable e, tied to the vertex's
 	// unscaled copy by the nonlinear atom e == fk_ee(Q), and enters the
 	// rows through its perspective copy E (E = e when the vertex is used,
@@ -1000,8 +999,8 @@ GCSWaypointProblem BuildGCSWaypointProblem(
 				throw std::runtime_error(
 					"GCSWaypointMPC: hold " + std::to_string(hold_id) +
 					" was declared rigid=True (offset fixed in the end-effector's own "
-					"frame); that relation is nonlinear -- use the evolutionary "
-					"waypoint solver, or declare the hold translation-only.");
+					"frame); that relation is nonlinear and unsupported by this solver -- "
+					"declare the hold translation-only.");
 			}
 			const int sg_v = subgraph.subgraph_id(hold.v_node);
 			if (sg_v < 0) continue;  // target not yet in this horizon

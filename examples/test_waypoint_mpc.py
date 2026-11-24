@@ -24,7 +24,6 @@ from pydrake.math import eq
 from goc_mpc import (
     GraphOfConstraints,
     MILPWaypointMPC,
-    EvolutionaryWaypointSolver,
     GraphTimingMPC,
     WaypointSolver,
     WaypointObjective,
@@ -205,45 +204,6 @@ def solve(graph: GraphOfConstraints):
 
 
 # ---------------------------------------------------------------------------
-# JAX-native evolutionary solver, routed through EvolutionaryWaypointSolver
-# instead of MILP. Works against either graph: build_simple_graph() (every
-# node's agent targets are literal/fixed -- no add_variable() calls at all)
-# or build_graph_with_assignments() (each node owned by one GA-searched
-# variable). Node targets are added to the graph via add_constraint() (a real
-# pydrake.symbolic Formula) and auto-derived by spec.py from
-# graph.phi_to_formula_map -- no manual re-supply needed, unlike before this
-# formula was opaque to the JAX side.
-# ---------------------------------------------------------------------------
-def solve_evolutionary(graph: GraphOfConstraints):
-    robot_spec = [Block.R(DIM)]
-    splines = [CubicConfigurationSpline(robot_spec) for _ in range(N_AGENTS)]
-    remaining = list(range(graph.structure.num_nodes))
-
-    waypoint_mpc = EvolutionaryWaypointSolver(
-        graph, splines,
-        objective="avg",
-        wp_bounds=(-10.0, 10.0),
-        pop_size=30, n_gen=60,
-    )
-
-    ok = waypoint_mpc.solve(remaining, X0)
-    if not ok:
-        raise RuntimeError("Evolutionary waypoint solver failed")
-
-    waypoints = waypoint_mpc.view_waypoints()
-    assignments = waypoint_mpc.view_assignments()
-    var_asgn = waypoint_mpc.view_var_assignments()
-    solve_time = waypoint_mpc.get_last_solve_time()
-
-    print(f"\nEvolutionary solver solve time : {solve_time*1e3:.1f} ms")
-    print(f"Waypoints ({waypoints.shape}):\n{waypoints}")
-    print(f"Assignments  : {assignments}")
-    print(f"Var assignments: {var_asgn}")
-
-    return waypoints, assignments, var_asgn
-
-
-# ---------------------------------------------------------------------------
 # Visualise
 # ---------------------------------------------------------------------------
 def visualise_2d(waypoints: np.ndarray,
@@ -374,18 +334,10 @@ def main():
 
     waypoints, wps_list, agent_nodes_list = solve(graph)
 
-    evo_waypoints, evo_assignments, evo_var_asgn = solve_evolutionary(graph)
-    print("\n--- MILP vs Evolutionary comparison ---")
-    print(f"MILP waypoints:\n{waypoints}")
-    print(f"Evolutionary waypoints:\n{evo_waypoints}")
-    print(f"Evolutionary var assignments: {evo_var_asgn}")
-
-    # Also exercise the GA-searched-assignment path (build_graph_with_
-    # assignments() -- each node owned by one add_variable() variable) so
-    # both n_variables==0 (above) and n_variables>0 are covered.
-    assign_graph = build_graph_with_assignments()
-    _, _, assign_var_asgn = solve_evolutionary(assign_graph)
-    print(f"\nbuild_graph_with_assignments() var assignments: {assign_var_asgn}")
+    # Also solve build_graph_with_assignments() (each node owned by one
+    # add_variable() variable), so graphs with and without assignable
+    # variables are both covered.
+    solve(build_graph_with_assignments())
 
     visualise_2d(waypoints, wps_list, agent_nodes_list)
 

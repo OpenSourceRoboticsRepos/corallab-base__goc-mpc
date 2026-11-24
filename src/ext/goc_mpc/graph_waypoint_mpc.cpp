@@ -40,9 +40,7 @@ void GraphWaypointMPC::BeginSolve(const std::vector<int>& remaining_vertices,
 	// (vs. the previous call) overwrites that node's row with the real x0
 	// given on THIS call, once, before anything reads it as previous_X -- not
 	// every cycle after, since the contract is a frozen constant once a node
-	// has passed, not a continuously-tracked one. Mirrors
-	// EvolutionaryWaypointSolver's equivalent fix
-	// (evolutionary_waypoint_solver/mpc.py's solve()).
+	// has passed, not a continuously-tracked one.
 	const std::set<int> remaining_set(remaining_vertices.begin(), remaining_vertices.end());
 	if (_has_prev_remaining_set) {
 		for (int v : _prev_remaining_set) {

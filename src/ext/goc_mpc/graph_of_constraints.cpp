@@ -285,10 +285,9 @@ Eigen::VectorXi GraphOfConstraints::constrained_columns(
 	// Rigid-carry holds incident to `node` (add_hold / add_assignable_hold).
 	// A hold is pure bookkeeping (hold_ops) -- it carries no symbolic
 	// formula the loops above could see -- but it DOES pin geometry at both
-	// its endpoints: the held
-	// object's world position moves exactly as the holding agent's
-	// end-effector does (see the JAX solver's _resolve_holds / MILP's
-	// Constraint 14a). Without this, an INTERIOR node whose only claim on an
+	// its endpoints: the held object's world position moves exactly as the
+	// holding agent's end-effector does (see MILP's Constraint 14a). Without
+	// this, an INTERIOR node whose only claim on an
 	// agent/object is a transport hold (e.g. a Place node before a later
 	// handoff -- its own node constraint pins just the object band, leaving
 	// the arm's position to the hold back to Pick) reads as unconstrained
@@ -296,7 +295,7 @@ Eigen::VectorXi GraphOfConstraints::constrained_columns(
 	// spline straight past it. Mark the held object's leading position
 	// columns and the holding agent's leading position columns (what the
 	// rigid-carry relation actually couples -- position only, workspace_dim
-	// wide, matching _resolve_holds).
+	// wide).
 	for (const auto& [hold_id, hold] : hold_ops) {
 		if (hold.u_node != node && hold.v_node != node) continue;
 		for (int oid : hold.held_point_ids) {
@@ -642,11 +641,9 @@ struct ResolvedColumn {
 
 // Resolves `var` against graph._agent_q/_agent_q_u/_agent_q_v ONLY, not
 // _var_agent_q(_u/_v) -- an assignable hold/constraint's actual agent isn't
-// known until MILP resolves it (or, for the evolutionary solver, until
-// solve time), so a formula built from a var_agent_q placeholder can't be
-// grouped by (agent_id, block_index) at add_constraint time. Same
-// limitation _resolve_holds (evolutionary_waypoint_solver/spec.py) already
-// has for assignable holds -- see PopulateBlockResidualGroups' own doc
+// known until a waypoint solver resolves it, so a formula built from a
+// var_agent_q placeholder can't be grouped by (agent_id, block_index) at
+// add_constraint time -- see PopulateBlockResidualGroups' own doc
 // comment (graph_of_constraints.hpp). Returns std::nullopt if `var` isn't a
 // component of any currently-created placeholder row in any of the three
 // families (e.g. an object_q variable, or simply not one of these
@@ -1494,7 +1491,7 @@ int GraphOfConstraints::add_constraint(int node, const drake::symbolic::Formula&
 	return _add_symbolic_op(node, f);
 }
 
-int GraphOfConstraints::add_edge_constraint(int u, int v, const drake::symbolic::Formula& f, bool live) {
+int GraphOfConstraints::add_edge_constraint(int u, int v, const drake::symbolic::Formula& f) {
 	const drake::symbolic::Variables free_vars = f.GetFreeVariables();
 	if (_agent_v.ReferencesAny(free_vars)) {
 		throw std::runtime_error("add_edge_constraint: agent_v (velocity) constraints are node constraints only");
@@ -1534,10 +1531,10 @@ int GraphOfConstraints::add_edge_constraint(int u, int v, const drake::symbolic:
 
 	if (involved_var_ids.size() == 1) {
 		_num_total_assignables++;
-		return _add_symbolic_edge_op(u, v, f, /*along_edge=*/true, live, involved_var_ids[0]);
+		return _add_symbolic_edge_op(u, v, f, /*along_edge=*/true, involved_var_ids[0]);
 	}
 
-	return _add_symbolic_edge_op(u, v, f, /*along_edge=*/has_plain, live);
+	return _add_symbolic_edge_op(u, v, f, /*along_edge=*/has_plain);
 }
 
 int GraphOfConstraints::add_assignable_constraint(

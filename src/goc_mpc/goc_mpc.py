@@ -186,10 +186,8 @@ class GraphOfConstraintsMPC():
             waypoint_solver: WaypointSolver = WaypointSolver.kGurobi,
             waypoint_objective: WaypointObjective = WaypointObjective.kMinMaxL1,
             waypoint_enforce_rigidity: bool = False,
-            # pass an already-constructed GraphWaypointMPC (e.g. an
-            # EvolutionaryWaypointSolver, which is duck-typed to this
-            # protocol rather than a real C++ subclass) to use it directly;
-            # waypoint_solver/waypoint_objective/
+            # pass an already-constructed GraphWaypointMPC (e.g. a
+            # VRPWaypointMPC) to use it directly; waypoint_solver/waypoint_objective/
             # waypoint_enforce_rigidity are then ignored, since the
             # instance is already configured. Leave unset (default) to keep
             # auto-building a MILPWaypointMPC from those args, as before.
@@ -430,15 +428,6 @@ class GraphOfConstraintsMPC():
                                                 solver = waypoint_solver,
                                                 objective = waypoint_objective,
                                                 enforce_rigidity = waypoint_enforce_rigidity)
-        # Only the JAX solvers read phi activation (spec.py scales an
-        # activatable phi's rows by its param); the C++ ones would keep
-        # enforcing an inactive phi as if it were always on.
-        if (isinstance(self.waypoint_mpc, (MILPWaypointMPC, GraphWaypointMPC))
-                and len(graph.phi_to_active_param_map) > 0):
-            raise NotImplementedError(
-                f"{type(self.waypoint_mpc).__name__} does not support activatable "
-                "phis (add_constraint(..., active_param=)) -- use the evolutionary "
-                "or dp_master waypoint solver")
         if ((graph.alternative_groups or graph.repeat_reopen)
                 and not isinstance(self.waypoint_mpc, _VRPWaypointMPC)):
             raise NotImplementedError(
@@ -550,15 +539,6 @@ class GraphOfConstraintsMPC():
             if self._has_open_predecessor(node):
                 logger.debug("Did not complete %s -- a predecessor is still remaining",
                              self.graph.get_node_name(node))
-                continue
-            # A node cannot be passed while any of its phis is switched off
-            # (add_constraint(..., active_param=)): the subset that IS active
-            # may already hold, but the node is not done until all of it does.
-            inactive = [phi_id for phi_id in self.graph.get_phi_ids(node)
-                        if not self.graph.is_phi_active(phi_id)]
-            if inactive:
-                logger.debug("Did not complete %s -- inactive phi id(s): %s",
-                             self.graph.get_node_name(node), inactive)
                 continue
             phi_results = {phi_id: self.graph.evaluate_phi(phi_id, x, assignments, self.phi_tolerance)
                            for phi_id in self.graph.get_phi_ids(node)}

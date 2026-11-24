@@ -154,7 +154,6 @@ void init_submodule_goc_mpc(py::module_& m) {
 		     py::arg("workspace_dim") = 3)
 		.def_readonly("workspace_dim", &GraphOfConstraints::workspace_dim)
 		.def_readonly("_robot_specs", &GraphOfConstraints::_robot_specs)
-		.def_readonly("_object_specs", &GraphOfConstraints::_object_specs)
 		// The global state box every waypoint row lies in (total_dim each).
 		.def_readonly("_global_x_lb", &GraphOfConstraints::_global_x_lb)
 		.def_readonly("_global_x_ub", &GraphOfConstraints::_global_x_ub)
@@ -174,11 +173,6 @@ void init_submodule_goc_mpc(py::module_& m) {
 		.def("object_ambient_dim", &GraphOfConstraints::object_ambient_dim, py::arg("object_id"))
 		.def("constrained_columns", &GraphOfConstraints::constrained_columns,
 		     py::arg("node"), py::arg("var_assignments") = Eigen::VectorXi())
-		// The authoritative routing/ordering agent-ownership dispatch for one
-		// node phi (see the C++ PhiAgentSource doc). Both PhiOwningAgents
-		// (get_agent_paths) and evolutionary_waypoint_solver/spec.py build on
-		// this rather than re-implementing the exempt/var/static/formula chain.
-		.def("phi_agent_source", &GraphOfConstraints::phi_agent_source, py::arg("phi_id"))
 		.def("agent_col_offset", &GraphOfConstraints::agent_col_offset, py::arg("agent_id"))
 		.def("object_col_offset", &GraphOfConstraints::object_col_offset, py::arg("object_id"))
 		// Whole-array form of the above (agent_col_offset(i) for i in
@@ -190,25 +184,14 @@ void init_submodule_goc_mpc(py::module_& m) {
 		.def_readonly("backtrack_map", &GraphOfConstraints::backtrack_map)
 		.def_readonly("alternative_groups", &GraphOfConstraints::alternative_groups)
 		.def_readonly("repeat_reopen", &GraphOfConstraints::repeat_reopen)
-		.def_readonly("phi_to_variable_map", &GraphOfConstraints::phi_to_variable_map)
-		.def_readonly("phi_to_static_assignment_map", &GraphOfConstraints::_phi_to_static_assignment_map)
 		// Node phi ids flagged add_constraint(..., routes=False) -- excluded
 		// from get_agent_paths' agent-node ownership resolution.
 		.def_readonly("phi_routing_exempt", &GraphOfConstraints::_phi_routing_exempt)
-		.def_readonly("node_to_phis_map", &GraphOfConstraints::node_to_phis_map)
-		.def_readonly("edge_to_phis_map", &GraphOfConstraints::edge_to_phis_map)
-		// Edge phi ids registered via add_edge_constraint(..., live=True) --
-		// see that method's docstring. EvolutionaryWaypointSolver reads this
-		// directly off the graph instead of taking a separate live_phi_ids
-		// constructor argument, so the live/frozen choice lives with the
-		// constraint that defines it, not with whichever solver happens to
-		// run it.
-		.def_readonly("live_edge_phis", &GraphOfConstraints::live_edge_phis)
 		// Canonical hold registry (see HoldDeclaration) -- populated by
 		// add_robot_holding_cube_constraint/add_assignable_robot_holding_
 		// point_constraint. Single source of truth for "which edges hold
-		// which objects" for non-MILP consumers (e.g. the JAX evolutionary
-		// solver).
+		// which objects" for the waypoint solvers, the initialization
+		// oracle and GraphOfConstraintsMPC's hold-drift check.
 		.def_readonly("hold_ops", &GraphOfConstraints::hold_ops)
 		// add_variable_constraint / add_variable_ineq_constraint records:
 		// {var: allowed agents} (absent == every agent) and [(var1, var2)].
@@ -216,48 +199,13 @@ void init_submodule_goc_mpc(py::module_& m) {
 		.def_readonly("var_ineq_pairs", &GraphOfConstraints::var_ineq_pairs)
 		// Raw Formula records for the unified symbolic constraint API
 		// (add_constraint / add_assignable_constraint / add_edge_constraint),
-		// keyed by phi id — introspectable so non-MILP consumers (e.g. the
-		// JAX evolutionary solver) can compile the same constraint
-		// themselves instead of duplicating it by hand. Combine with
-		// node_to_phis_map/edge_to_phis_map (which node/edge each phi
-		// belongs to) and phi_to_variable_map (which var an assignable phi
-		// is gated on, if any).
+		// keyed by phi id — introspectable from Python (e.g. to report or
+		// re-evaluate a constraint) without duplicating it by hand.
 		.def_property_readonly("phi_to_formula_map", [](const GraphOfConstraints& self) {
 			std::map<int, drake::symbolic::Formula> out;
 			for (const auto& [id, rec] : self.symbolic_ops) out[id] = rec.formula;
 			return out;
 		})
-		.def_property_readonly("edge_phi_to_formula_map", [](const GraphOfConstraints& self) {
-			std::map<int, drake::symbolic::Formula> out;
-			for (const auto& [id, rec] : self.symbolic_edge_ops) out[id] = rec.formula;
-			return out;
-		})
-		// Optional analytic-projection hint per phi id (add_constraint/
-		// add_edge_constraint's proj= kwarg below) -- see
-		// GraphOfConstraints::phi_to_projection's own doc comment.
-		// Read-only, and only ever as large as the subset of phi ids that
-		// actually passed proj=; absent entries mean "no projection,
-		// compile the formula as an ordinary residual" everywhere.
-		.def_readonly("phi_to_projection_map", &GraphOfConstraints::phi_to_projection)
-		// Activation parameter per node phi id (add_constraint's
-		// active_param= kwarg) -- see GraphOfConstraints::phi_to_active_param.
-		.def_readonly("phi_to_active_param_map", &GraphOfConstraints::phi_to_active_param)
-		.def("is_phi_active", &GraphOfConstraints::is_phi_active, py::arg("phi_id"))
-		.def("set_phi_active", &GraphOfConstraints::set_phi_active,
-		     py::arg("phi_id"), py::arg("active"))
-		.def_readonly("edge_phi_to_projection_map", &GraphOfConstraints::edge_phi_to_projection)
-		// Which compiled form each edge_phi_to_formula_map entry is: True
-		// for an "along the edge" formula (plain agent_q/object_q/
-		// var_agent_q placeholders, an invariant applied at both endpoints),
-		// False for a relational one (u_agent_q/v_agent_q etc., a single
-		// relation coupling the two endpoints) -- see add_edge_constraint.
-		.def_property_readonly("edge_phi_to_along_edge_map", [](const GraphOfConstraints& self) {
-			std::map<int, bool> out;
-			for (const auto& [id, rec] : self.symbolic_edge_ops) out[id] = rec.along_edge;
-			return out;
-		})
-		.def_readonly("conditional_ordering_map", &GraphOfConstraints::_conditional_ordering_map)
-		.def_readonly("binary_cond_sym_vars", &GraphOfConstraints::_binary_cond_sym_vars)
 		.def("add_variable", &GraphOfConstraints::add_variable)
 		.def("add_grasp_change", &GraphOfConstraints::add_grasp_change)
 		.def("add_assignable_grasp_change", &GraphOfConstraints::add_assignable_grasp_change)
@@ -324,13 +272,8 @@ void init_submodule_goc_mpc(py::module_& m) {
 		     py::arg("spheres") =
 			     std::vector<std::tuple<std::string, Eigen::Vector3d, double>>{})
 		// Raw (agent_id, link_name) -> fk_fn registry (see set_robot_fk's
-		// doc comment) -- exposed read-only so the JAX evolutionary
-		// solver (src/goc_mpc/evolutionary_waypoint_solver/spec.py) can
-		// call a registered fk_fn DIRECTLY in Python (with a JAX tracer,
-		// under jax.jit/vmap tracing) to resolve an agent_link_pos(...)/
-		// agent_link_rot(...) constraint placeholder, bypassing
-		// link_pose's C++/pybind boundary entirely (which requires a
-		// concrete Eigen::VectorXd and cannot accept a tracer).
+		// doc comment), exposed read-only -- e.g. to list an agent's
+		// registered links.
 		.def_readonly("robot_fk_registry", &GraphOfConstraints::robot_fk_registry)
 		.def("link_pose", &GraphOfConstraints::link_pose,
 		     py::arg("agent_id"), py::arg("x"), py::arg("link_name") = "ee")
@@ -421,8 +364,7 @@ void init_submodule_goc_mpc(py::module_& m) {
 		// Runtime-editable scalar parameters -- see GraphOfConstraints::_param's
 		// doc comment. add_param declares one (returning its id); param(id)
 		// is the placeholder Expression to reference inside a Formula;
-		// set_param overwrites its value in place, cheap on both solvers
-		// (no Formula re-authoring, no jax retrace on the evolutionary side).
+		// set_param overwrites its value in place (no Formula re-authoring).
 		.def("add_param", &GraphOfConstraints::add_param, py::arg("initial_value") = 0.0)
 		.def("param", &GraphOfConstraints::param, py::arg("id"))
 		.def("set_param", &GraphOfConstraints::set_param, py::arg("id"), py::arg("value"))
@@ -445,19 +387,13 @@ void init_submodule_goc_mpc(py::module_& m) {
 		.def("v_var_agent_q", &GraphOfConstraints::v_var_agent_q, py::arg("var"))
 		// accept either a single Formula or a numpy array of Formulas (from
 		// element-wise == on object arrays) and reduce with conjunction.
-		// proj: optional ProjOperator (see phi_to_projection's doc comment) --
-		// stashed opaquely against the returned phi id for the evolutionary
-		// solver to pick up later; this binding never inspects it.
 		// routes: pass false for a constraint that bounds where an agent may
 		// be without implying it must route through this node (a global
 		// validity bound -- e.g. a joint-limit box stamped on every node);
 		// get_agent_paths then won't treat it as agent-node ownership. See
 		// GraphOfConstraints::_phi_routing_exempt.
-		// active_param: an add_param id that switches this phi on (> 0.5) and
-		// off at runtime -- see GraphOfConstraints::phi_to_active_param.
 		.def("add_constraint", [](GraphOfConstraints& self, int node,
-		                          py::object formula_obj, py::object proj, bool routes,
-		                          py::object active_param) -> int {
+		                          py::object formula_obj, bool routes) -> int {
 			drake::symbolic::Formula f;
 			try {
 				f = py::cast<drake::symbolic::Formula>(formula_obj);
@@ -469,28 +405,18 @@ void init_submodule_goc_mpc(py::module_& m) {
 					else        f = f && fh;
 				}
 			}
-			if (!active_param.is_none()) {
-				const int pid = py::cast<int>(active_param);
-				if (pid < 0 || pid >= self.num_params())
-					throw std::invalid_argument("add_constraint: active_param " +
-						std::to_string(pid) + " is not an add_param id");
-			}
-			// A velocity constraint (agent_v) isn't a phi, so none of the phi
-			// options apply -- add_constraint returns its velocity_ops id.
+			// A velocity constraint (agent_v) isn't a phi, so routes doesn't
+			// apply -- add_constraint returns its velocity_ops id.
 			const bool velocity = self._agent_v.ReferencesAny(f.GetFreeVariables());
-			if (velocity && (!proj.is_none() || !routes || !active_param.is_none()))
-				throw std::invalid_argument("add_constraint: proj/routes/active_param don't apply to agent_v (velocity) constraints");
+			if (velocity && !routes)
+				throw std::invalid_argument("add_constraint: routes doesn't apply to agent_v (velocity) constraints");
 			int phi_id = self.add_constraint(node, f);
 			if (velocity) return phi_id;
-			if (!proj.is_none()) self.phi_to_projection[phi_id] = proj;
 			if (!routes) self._phi_routing_exempt.insert(phi_id);
-			if (!active_param.is_none())
-				self.phi_to_active_param[phi_id] = py::cast<int>(active_param);
 			return phi_id;
-		}, py::arg("node"), py::arg("formula"), py::arg("proj") = py::none(),
-		   py::arg("routes") = true, py::arg("active_param") = py::none())
+		}, py::arg("node"), py::arg("formula"), py::arg("routes") = true)
 		.def("add_edge_constraint", [](GraphOfConstraints& self, int u, int v,
-					       py::object formula_obj, bool live, py::object proj) -> int {
+					       py::object formula_obj) -> int {
 			drake::symbolic::Formula f;
 			try {
 				f = py::cast<drake::symbolic::Formula>(formula_obj);
@@ -502,10 +428,8 @@ void init_submodule_goc_mpc(py::module_& m) {
 					else        f = f && fh;
 				}
 			}
-			int phi_id = self.add_edge_constraint(u, v, f, live);
-			if (!proj.is_none()) self.edge_phi_to_projection[phi_id] = proj;
-			return phi_id;
-		}, py::arg("u"), py::arg("v"), py::arg("formula"), py::arg("live") = false, py::arg("proj") = py::none())
+			return self.add_edge_constraint(u, v, f);
+		}, py::arg("u"), py::arg("v"), py::arg("formula"))
 		// CONDITIONAL ORDERING API ////////////////////////////
 		.def("assignment_sym", &GraphOfConstraints::assignment_sym, py::arg("var"))
 		.def("add_binary_cond_var", &GraphOfConstraints::add_binary_cond_var)

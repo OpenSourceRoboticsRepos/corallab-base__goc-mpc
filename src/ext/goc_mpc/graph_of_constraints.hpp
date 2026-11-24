@@ -69,10 +69,10 @@ struct BlockResidualGroup {
 // Raw, introspectable records for the unified symbolic constraint API
 // (add_constraint / add_assignable_constraint / add_edge_constraint). These
 // store the original drake::symbolic::Formula (with placeholders
-// unsubstituted) instead of a pre-built closure, so that consumers other than
-// MILPWaypointMPC (e.g. the JAX evolutionary solver) can introspect and
-// independently compile the same constraint. Compilation into actual Drake
-// constraints happens at build time in symbolic_constraint_compiler.*.
+// unsubstituted) instead of a pre-built closure, so that the waypoint solvers,
+// the initialization oracle and the runtime evaluator can introspect and
+// independently compile the same constraint. MILPWaypointMPC's compilation into
+// Drake constraints happens at build time in symbolic_constraint_compiler.*.
 struct SymbolicNodeConstraint {
 	int id;
 	int node;
@@ -137,9 +137,8 @@ struct SymbolicEdgeConstraint {
 // (Torus/SO3Quat/SO3Mat, resolved against `graph`'s STATIC agent_q/
 // agent_q_u/agent_q_v placeholder families only -- var_agent_q's
 // dynamically-resolved agent isn't known until evaluation time, so a
-// formula referencing it never groups, same limitation _resolve_holds
-// (evolutionary_waypoint_solver/spec.py) already has for assignable holds)
-// by (side, agent_id, block_index), and keeps only COMPLETE groups (every
+// formula referencing it never groups) by (side, agent_id, block_index),
+// and keeps only COMPLETE groups (every
 // ambient component of the block present as a sibling leaf). Everything
 // else (R-typed leaves, incomplete manifold-block references, non-Eq
 // atoms) is left in *ungrouped untouched, evaluated exactly as before.
@@ -157,9 +156,9 @@ void PopulateBlockResidualGroups(
 // variable (var_id); exactly one of the two is set. Populated by
 // add_robot_holding_cube_constraint / add_assignable_robot_holding_point_
 // constraint (which otherwise only register a proximity check) so that
-// MILPWaypointMPC's Constraint 14 (rigid-hold + stationary-object dynamics)
-// and any other consumer (e.g. the JAX evolutionary solver) can read a
-// single source of truth for "which edges are holds".
+// MILPWaypointMPC's Constraint 14 (rigid-hold + stationary-object dynamics),
+// GCSWaypointMPC, the initialization oracle and GraphOfConstraintsMPC can read
+// a single source of truth for "which edges are holds".
 struct HoldDeclaration {
 	int id;
 	int u_node;
@@ -175,10 +174,9 @@ struct HoldDeclaration {
 	// rigid carry, the held point keeps its offset in the END-EFFECTOR'S OWN
 	// frame (`R_ee^T (point - p_ee)` equal at both nodes), so the carry
 	// survives the holder turning between pick-up and release. Nonlinear in
-	// the holder's configuration in general: honoured by the evolutionary
-	// waypoint solver (spec.py's _resolve_holds; position only), rejected by
-	// GCS. MILP (enforce_rigidity) carries the full SE(3) pose, only where
-	// that's linear -- u has passed, holder and object are [R(3), SO3Mat] --
+	// the holder's configuration in general: rejected by GCS and not read by
+	// the initialization oracle. MILP (enforce_rigidity) carries the full
+	// SE(3) pose, only where that's linear -- u has passed, holder and object are [R(3), SO3Mat] --
 	// and raises otherwise, or if the solved orientation isn't a rotation.
 	bool rigid = false;
 };
@@ -376,9 +374,9 @@ private:
 // The agent-ownership source of a single node phi, for routing/ordering
 // purposes -- the ONE authoritative dispatch over the exempt set / the
 // assignable-var map / the static-grasp map / the phi's own Formula.
-// Computed by GraphOfConstraints::phi_agent_source; both PhiOwningAgents
-// (get_agent_paths, C++) and the JAX solver's spec.py derive their answer
-// from this rather than re-implementing the dispatch. Deliberately left
+// Computed by GraphOfConstraints::phi_agent_source; PhiOwningAgents
+// (get_agent_paths) derives its answer from this rather than
+// re-implementing the dispatch. Deliberately left
 // UNRESOLVED for the assignable case (`kVar` carries the var id, not a
 // concrete agent) so a caller that still has to search over assignments
 // keeps that freedom; PhiOwningAgents resolves it against a concrete
@@ -435,20 +433,6 @@ struct GraphOfConstraints {
 	std::map<int, struct SymbolicEdgeConstraint> symbolic_edge_ops;
 	std::map<int, int> _edge_phi_to_static_assignment_map;
 
-	// Populated by add_edge_constraint(..., live=true) -- see that method's
-	// docstring. Edge-only: a node constraint straddles exactly one node's
-	// activity state (it can only reference that node's own agent_q/object_q
-	// placeholders -- the DRAKE_DEMAND in add_edge_constraint is exactly what
-	// stops a node-scoped formula from reaching into another node's row) and
-	// is, by construction, already known-satisfied the moment its node
-	// passes (that's the actual passing criterion, checked by
-	// GraphOfConstraintsMPC._solve_for_timing before removing it from
-	// remaining_phases) -- so live/frozen has no effect on a node
-	// constraint's own already-certified residual. It only matters for an
-	// edge constraint, whose `u` side can be a passed node while `v` is still
-	// being solved for.
-	std::set<int> live_edge_phis;
-
 	// Assignment-variable constraints. var_candidates[var]: the agents var
 	// may be assigned to (absent == every agent; add_variable_constraint
 	// intersects on repeated calls). var_ineq_pairs: (var1, var2) that must
@@ -483,50 +467,6 @@ struct GraphOfConstraints {
 	// single-point model.
 	std::map<int, sqp_short_path::AgentCollisionSpec> agent_collision_specs;
 
-	// Optional analytic-projection hint attached to a symbolic node/edge
-	// constraint (add_constraint(..., proj=...)/add_edge_constraint(...,
-	// proj=...)), keyed by phi id -- an opaque Python object (a
-	// goc_mpc.evolutionary_waypoint_solver.projection.ProjOperator, though
-	// this class has no need to know that) this solver's Python side never
-	// reads directly; only the JAX evolutionary solver
-	// (evolutionary_waypoint_solver/spec.py) consults it, to replace that
-	// constraint's soft AL residual with an exact substitution (analytic
-	// IK, a fixed grasp offset, etc.) instead of searching the pinned
-	// columns continuously. Not populated by this class itself -- set
-	// directly by the add_constraint/add_edge_constraint pybind wrappers
-	// in goc_mpc.cpp, alongside the phi id those calls already return, the
-	// same way robot_fk_registry above is populated by set_robot_fk rather
-	// than by any core add_* method. A phi with no entry here (the common
-	// case) is unaffected: MILPWaypointSolver and any other consumer never
-	// look at this map, and keep compiling phi_to_formula_map/edge_phi_to_
-	// formula_map's Formula as an ordinary residual.
-	std::map<int, py::object> phi_to_projection;
-	std::map<int, py::object> edge_phi_to_projection;
-
-	// Node phi id -> the runtime parameter (add_param id) that ACTIVATES it
-	// (add_constraint(..., active_param=...)). A phi with an entry is active
-	// while that parameter reads > 0.5; one without is always active. An
-	// inactive phi constrains nothing (the evolutionary solver scales its
-	// residual rows by the parameter) and blocks its node from being passed
-	// (GraphOfConstraintsMPC._check_progression) -- so a node whose phis are
-	// switched on over time is solved against its active subset, warm-started
-	// from what the earlier subset produced, and only completes once every
-	// phi is active and satisfied. Populated by the add_constraint pybind
-	// wrapper, like phi_to_projection above.
-	std::map<int, int> phi_to_active_param;
-	bool is_phi_active(int phi_id) const {
-		auto it = phi_to_active_param.find(phi_id);
-		return it == phi_to_active_param.end() || _param_values(it->second) > 0.5;
-	}
-	void set_phi_active(int phi_id, bool active) {
-		auto it = phi_to_active_param.find(phi_id);
-		if (it == phi_to_active_param.end())
-			throw std::invalid_argument(
-				"set_phi_active: phi " + std::to_string(phi_id) +
-				" was not declared with active_param= and is always active");
-		_param_values(it->second) = active ? 1.0 : 0.0;
-	}
-
 	// Node phi ids the caller flagged as NOT implying the referenced agent
 	// must route through / be assigned to the node
 	// (add_constraint(..., routes=false)) -- a global validity bound, e.g. a
@@ -536,7 +476,7 @@ struct GraphOfConstraints {
 	// get_agent_paths's ownership resolution; the constraint is still
 	// compiled and enforced normally everywhere else. Populated by the
 	// add_constraint pybind wrapper in goc_mpc.cpp, alongside the phi id it
-	// returns, the same way phi_to_projection above is.
+	// returns.
 	std::set<int> _phi_routing_exempt;
 
 	// backtracking map
@@ -565,9 +505,7 @@ struct GraphOfConstraints {
 	// GraphOfConstraintsMPC as nodes complete (commit_variable_assignment) or
 	// get reopened by backtracking (clear_variable_commitment). Kept here
 	// (rather than threaded through GraphWaypointMPC::Solve's shared
-	// interface) so MILPWaypointMPC can read it directly without forcing a
-	// signature change onto the duck-typed EvolutionaryWaypointSolver, which
-	// does not consume it.
+	// interface) so the waypoint solvers can read it directly off the graph.
 	std::map<int, int> commit_trigger_node_to_var;
 	std::map<int, int> committed_assignments;
 
@@ -669,10 +607,7 @@ struct GraphOfConstraints {
 	// generator can reference a value it doesn't know yet at add_constraint
 	// time (e.g. derived from live sensor/env state) and correct it later
 	// via set_param without re-authoring the constraint's Formula. See
-	// add_param/param/set_param below, and formula_compiler.py's/spec.py's
-	// param_map (evolutionary side: threaded as a genuine jax runtime
-	// argument, not a value baked into the compiled/jitted closure, so
-	// set_param never forces a retrace).
+	// add_param/param/set_param below.
 	PlaceholderVarFamily<int> _param;
 	Eigen::VectorXd _param_values;
 
@@ -685,7 +620,7 @@ struct GraphOfConstraints {
 	// (agent_id, link_name) forward kinematics, flattened row-major
 	// (workspace_dim*workspace_dim-wide -- entry (i, j) of the
 	// workspace_dim x workspace_dim rotation matrix sits at index
-	// i*workspace_dim + j, matching numpy/jax's default 'C'-order
+	// i*workspace_dim + j, matching numpy's default 'C'-order
 	// flatten()/reshape()) -- see agent_link_rot() below.
 	PlaceholderVarFamily<std::pair<int, std::string>> _agent_link_rot;
 
@@ -695,11 +630,11 @@ struct GraphOfConstraints {
 	// kinematics resolves them is decided by the variable's runtime
 	// assignment -- EvaluateSymbolicNodeConstraint's `assigned_agent` (the
 	// same value that resolves _var_agent_q's own columns) -- so a formula
-	// using one is legal only where that assignment is known: the runtime
-	// node-completion evaluator, and (via a projection that pins
-	// var_agent_q(var)'s columns, which transitively determine this FK) the
-	// evolutionary/dp_master waypoint solvers. MILPWaypointMPC raises
-	// (RequireFullySubstituted), same as the concrete FK placeholders.
+	// using one is legal only where that assignment is known or enumerated:
+	// the runtime node-completion evaluator, GCSWaypointMPC/SCIPWaypointMPC
+	// (each candidate holder's symbolic FK -- SymbolicFKSubstitution) and the
+	// initialization oracle. MILPWaypointMPC raises (RequireFullySubstituted),
+	// same as the concrete FK placeholders.
 	PlaceholderVarFamily<std::pair<int, std::string>> _var_agent_link_pos;
 	PlaceholderVarFamily<std::pair<int, std::string>> _var_agent_link_rot;
 
@@ -723,12 +658,10 @@ struct GraphOfConstraints {
 	// way to express this at all, since drake::symbolic::Formula has no
 	// dynamic-indexing primitive and must instead enumerate every candidate
 	// agent and big-M gate each one (see milp_waypoint_mpc.cpp's
-	// AddHoldRigidityAssignable/AddHoldRigidityAssignableGated) -- the JAX
-	// evolutionary solver resolves these placeholders with a genuinely
-	// dynamic (per-individual) jax.lax.dynamic_slice keyed off the
-	// GA-searched assignment (see spec.py's _make_row_resolver), so no
-	// enumeration is needed there. Consequently MILPWaypointMPC does NOT
-	// support compiling a relational edge formula that references these --
+	// AddHoldRigidityAssignable/AddHoldRigidityAssignableGated) -- the
+	// initialization oracle resolves these placeholders against the role's
+	// holder. MILPWaypointMPC does NOT support compiling a relational edge
+	// formula that references these --
 	// symbolic_constraint_compiler.cpp's CompileSymbolicEdgeConstraint has no
 	// substitution entry for them and will fail (unsubstituted free
 	// variables) if one ever reaches it.
@@ -848,23 +781,11 @@ struct GraphOfConstraints {
 	// actually produces, and agent_link_pos's placeholder is sized to
 	// workspace_dim to match.
 	//
-	// `fk_fn` is consulted by TWO independent callers, so it should be
-	// written using jax.numpy internally rather than plain numpy: (1)
-	// link_pose (below), called from C++ via pybind with a concrete
-	// numpy.ndarray -- runs eagerly, works fine for a jax.numpy-only body
-	// since jnp ops accept numpy input transparently; and (2) the JAX
-	// evolutionary solver (src/goc_mpc/evolutionary_waypoint_solver/spec.py),
-	// which reads the raw callable straight out of robot_fk_registry (see
-	// the pybind-exposed property of the same name) and calls it DIRECTLY
-	// in Python -- bypassing this C++ boundary entirely -- with a JAX
-	// tracer during jax.jit/vmap tracing, so it can back an
-	// agent_link_pos(agent_id, link_name) constraint placeholder (see
-	// below) that the evolutionary solver actually searches/solves
-	// against. A function using only jnp ops (no data-dependent branching,
-	// no numpy-only calls) is valid for both call sites; a plain
-	// numpy-only fk_fn works for (1) but will fail if ever referenced by
-	// an agent_link_pos constraint (2), since that path traces it under
-	// jax.jit with an abstract input.
+	// `fk_fn` is called eagerly by link_pose (below), from C++ via pybind
+	// with a concrete numpy.ndarray; it may be written in numpy or
+	// jax.numpy (link_pose coerces its results through numpy.asarray). The
+	// solvers that compile agent_link_pos/rot constraints use the symbolic
+	// FK of set_robot_symbolic_fk instead.
 	void set_robot_fk(int agent_id, const std::string& link_name, py::function fk_fn);
 	void set_robot_symbolic_fk(int agent_id, const std::string& link_name,
 				   drake::VectorX<drake::symbolic::Expression> position,
@@ -917,7 +838,7 @@ struct GraphOfConstraints {
 	// PhiAgentSource. The single authoritative dispatch (exempt set ->
 	// phi_to_variable_map -> _phi_to_static_assignment_map -> the phi's own
 	// Formula, scanning agent_q AND agent_link_pos/rot). PhiOwningAgents
-	// and evolutionary_waypoint_solver/spec.py both build on this.
+	// builds on this.
 	PhiAgentSource phi_agent_source(int phi_id) const;
 
 	// Determines, for each agent, the ordered sequence of nodes it visits,
@@ -1174,10 +1095,10 @@ struct GraphOfConstraints {
 	// Python-exposed way to declare that `held_point_ids` are rigidly held
 	// by a robot over edge (u -> v), either a statically assigned robot
 	// (add_hold) or one resolved later via an assignable variable
-	// (add_assignable_hold). Pure bookkeeping today (no proximity/rigidity
-	// constraint is added yet); MILPWaypointMPC's Constraint 14 and the JAX
-	// evolutionary solver are both moving to derive their rigid-hold /
-	// stationary-object dynamics constraints from this registry directly.
+	// (add_assignable_hold). Pure bookkeeping (no proximity/rigidity
+	// constraint is added here); MILPWaypointMPC's Constraint 14 and
+	// GCSWaypointMPC derive their rigid-hold / stationary-object dynamics
+	// constraints from this registry directly.
 	// add_assignable_hold also auto-registers `u` as a commit trigger for
 	// `var` (see add_variable_commit) -- once pick-up completes, the
 	// routing solve can no longer reassign the hold's holder mid-grasp.
@@ -1239,12 +1160,12 @@ struct GraphOfConstraints {
 	// (add_constraint, or an "along the edge" add_edge_constraint) -- NOT
 	// as a u_/v_-prefixed relational edge placeholder, since it's tied to
 	// one fixed agent at authoring time, not a two-sided relation.
-	// Compilable only by the JAX evolutionary solver (which resolves it
-	// by calling the registered fk_fn directly, in Python, against
-	// robot_fk_registry -- see set_robot_fk's doc comment); MILPWaypointMPC
+	// Compilable in a node constraint by GCSWaypointMPC/SCIPWaypointMPC, and
+	// by the initialization oracle, through the agent's symbolic FK (set_robot_fk's
+	// symbolic_fk_fn -- see SymbolicFKSubstitution); MILPWaypointMPC
 	// raises a clear error if a formula referencing this placeholder ever
-	// reaches its compiler (symbolic_constraint_compiler.cpp), since
-	// drake::symbolic::Formula has no way to represent arbitrary FK.
+	// reaches its compiler (symbolic_constraint_compiler.cpp), since its
+	// linear program has no way to represent arbitrary FK.
 	drake::VectorX<drake::symbolic::Expression> agent_link_pos(int agent_id, const std::string& link_name);
 	// Rotation counterpart of agent_link_pos, above -- same registered
 	// fk_fn (its rotation half), same lazy-creation/scope/MILP-compilation
@@ -1299,27 +1220,7 @@ struct GraphOfConstraints {
 	drake::VectorX<drake::symbolic::Expression> u_var_agent_q(int var);
 	drake::VectorX<drake::symbolic::Expression> v_var_agent_q(int var);
 
-	// `live`: once this edge's `u` node passes (leaves a receding-horizon
-	// waypoint solver's remaining_vertices), should the constraint's `u` side
-	// keep reading the REAL, closed-loop state at that node (live_edge_phis
-	// above), or the solver's last FROZEN value from while the node was
-	// still active (the default)? The canonical case is a rigid-transport
-	// edge tying a released/grasped object's displacement to its carrying
-	// agent's: pyrobosim's actual grasp model (Robot._attach_object)
-	// collapses agent and object to the exact same pose the instant a grasp
-	// happens, zero standoff, not whatever nominal offset the plan
-	// approached the grasp with -- so that edge must read live, or it keeps
-	// propagating the (by-then-fictional) planned offset forward to every
-	// later node forever, and a node constraint pinning the object's final
-	// position downstream (e.g. a place node) can never converge within
-	// tolerance. Most edge constraints want the opposite (frozen):
-	// re-reading noisy live state for something that's just a planned
-	// intermediate waypoint would make the residual jitter with tracking
-	// error instead of holding the plan's own resolved value. Not consulted
-	// by MILPWaypointMPC (which has no live/frozen distinction -- see
-	// EvolutionaryWaypointSolver's module docstring); only meaningful for
-	// the evolutionary waypoint solver today.
-	int add_edge_constraint(int u, int v, const drake::symbolic::Formula& f, bool live = false);
+	int add_edge_constraint(int u, int v, const drake::symbolic::Formula& f);
 
 private:
 
@@ -1358,7 +1259,7 @@ private:
 	}
 
 	int _add_symbolic_edge_op(int u, int v, const drake::symbolic::Formula& f,
-				  bool along_edge, bool live = false, std::optional<int> var_id = std::nullopt) {
+				  bool along_edge, std::optional<int> var_id = std::nullopt) {
 		const int id = num_edge_phis++;
 		edge_to_phis_map[std::make_pair(u, v)].push_back(id);
 		if (var_id.has_value()) edge_phi_to_variable_map[id] = var_id.value();
@@ -1367,7 +1268,6 @@ private:
 		PopulateBlockResidualGroups(*this, f, &groups, &ungrouped);
 		symbolic_edge_ops[id] = SymbolicEdgeConstraint{
 			id, u, v, f, along_edge, var_id, std::move(groups), std::move(ungrouped)};
-		if (live) live_edge_phis.insert(id);
 		return id;
 	}
 };

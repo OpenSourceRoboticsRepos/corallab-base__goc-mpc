@@ -23,8 +23,7 @@ enum class WaypointObjective { kMinMaxL1, kAvgL1, kMinMaxL2, kAvgL2, kMinMaxTrav
 // per-node arrival-time estimate. Holds the bookkeeping that's genuinely
 // shared across solver families (output buffers, warm-start state, timing,
 // objective/edge-cost config); Solve() is the one hook each concrete solver
-// family (MILP/Gurobi/Mosek today, an evolutionary solver later) implements
-// completely differently.
+// family (MILP, GCS, SCIP, VRP) implements completely differently.
 class GraphWaypointMPC {
 protected:
 	// reference to graph of constraints object.

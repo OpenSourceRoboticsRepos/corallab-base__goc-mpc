@@ -8,8 +8,8 @@
 // produced by GraphOfConstraints::add_constraint / add_assignable_constraint /
 // add_edge_constraint) into real Drake MathematicalProgram constraints, at
 // MILPWaypointMPC build time, parameterized by the stored record so the raw
-// Formula stays introspectable for non-MILP consumers (e.g. the JAX
-// evolutionary solver's formula_compiler.py).
+// Formula stays introspectable for the other solvers and the runtime
+// evaluator.
 void CompileSymbolicNodeConstraint(
 	drake::solvers::MathematicalProgram& prog,
 	const SubgraphOfConstraints& subgraph,

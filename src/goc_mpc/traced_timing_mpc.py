@@ -5,9 +5,7 @@ of GraphTimingMPC's straight-line chord between graph nodes.
 
 `GraphOfConstraintsMPC` (goc_mpc.py) accepts any object satisfying
 GraphTimingMPC's public surface via its `timing_mpc=` constructor argument
-(no isinstance check), the same extension point already used for
-EvolutionaryWaypointSolver on the waypoint side -- see
-goc_mpc.evolutionary_waypoint_solver.
+(no isinstance check).
 
 A single `GraphTimingMPC` instance backs this class -- NOT a coarse/traced
 pair of separate MPC objects (that was this class's original design; see

@@ -15,9 +15,6 @@ dependencies = [
     "numpy>=2.2.6",
     "jax>=0.4.30",
     "viser>=1.1.0",
-    "evosax>=0.3.1",
-    "optax>=0.2.0",
-    "ortools>=9.10",
 ]
 
 [project.optional-dependencies]
