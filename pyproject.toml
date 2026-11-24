@@ -38,7 +38,8 @@ include = ["CMakeLists.txt", "cmake", "src/ext"]
 minimum_version = "3.17"
 build_type = "RelWithDebInfo"
 source_path = "."
-build_args = ["-j8"]
+# Jobs: CMAKE_BUILD_PARALLEL_LEVEL (serial when unset); a fixed -j here would override it.
+build_args = []
 install_components = ["python_modules"]
 options = { CMAKE_CXX_COMPILER = "g++-11", CMAKE_C_COMPILER = "gcc-11" }
 
