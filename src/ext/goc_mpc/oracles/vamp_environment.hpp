@@ -42,6 +42,9 @@ public:
 	// Safe to call concurrently.
 	std::vector<std::string> FirstHits(const std::vector<float>& x, const std::vector<float>& y,
 					   const std::vector<float>& z, const std::vector<float>& r) const;
+	// As FirstHits, but only whether each query sphere hits something.
+	std::vector<bool> Hits(const std::vector<float>& x, const std::vector<float>& y, const std::vector<float>& z,
+			       const std::vector<float>& r) const;
 
 private:
 	friend class VampRobot;
@@ -67,16 +70,24 @@ public:
 
 	struct Result {
 		bool free = true;
-		// When not free: sphere `sphere` within the margin of `hit`, or, with
-		// `hit` empty, spheres `sphere` and `other` in self-collision.
+		// When not free: sphere `sphere` overlaps ball `ball` (an index into
+		// Check's balls), or is within the margin of an environment shape (its
+		// name `hit` when explained), or, with `other` set, is in
+		// self-collision with sphere `other`.
 		int sphere = -1;
 		int other = -1;
+		int ball = -1;
 		std::string hit;
 	};
 	// One result per configuration of `configurations` (row-major,
-	// dimension() per row). Safe to call concurrently.
+	// dimension() per row): its spheres against the environment and against
+	// `balls` ((x, y, z, r) in the base frame), and its self-collision. With
+	// `explain`, a configuration colliding with the environment or itself
+	// says with what (`sphere`, `other`, `hit`); without, only that it does.
+	// Safe to call concurrently.
 	virtual std::vector<Result> Check(const VampEnvironment& environment,
-					  const std::vector<float>& configurations) const = 0;
+					  const std::vector<std::array<float, 4>>& balls,
+					  const std::vector<float>& configurations, bool explain) const = 0;
 
 protected:
 	// The environment's shapes as the kernels take them.

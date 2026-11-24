@@ -20,8 +20,8 @@ std::array<float, 3> F3(const Eigen::Vector3d& v) {
 }  // namespace
 
 VampCollisionChecker::VampCollisionChecker(const ObstacleSet& obstacles, double inflation,
-					   std::map<int, std::string> robots)
-	: _shapes(std::make_unique<Shapes>()), _inflation(inflation), _robots(std::move(robots)) {
+					   std::map<int, std::string> robots, bool explain)
+	: _shapes(std::make_unique<Shapes>()), _inflation(inflation), _robots(std::move(robots)), _explain(explain) {
 	const auto& all = obstacles.obstacles();
 	for (size_t i = 0; i < all.size(); ++i) {
 		const Obstacle& o = all[i];
@@ -38,6 +38,7 @@ VampCollisionChecker::VampCollisionChecker(const ObstacleSet& obstacles, double 
 			throw std::invalid_argument("VampCollisionChecker: obstacles must be 3D spheres and boxes");
 	}
 	for (const auto& [agent, name] : _robots) VampRobot::Make(name);  // throws for an unknown name
+	_world = std::make_shared<const VampEnvironment>(_shapes->boxes, _shapes->balls);
 }
 
 VampCollisionChecker::~VampCollisionChecker() = default;
@@ -88,6 +89,7 @@ const VampCollisionChecker::Placed& VampCollisionChecker::Place(const GraphOfCon
 		frame->translation[i] = static_cast<float>(t(i));
 	}
 	placed.base_from_world = frame;
+	placed.obstacles = std::make_shared<const VampEnvironment>(_shapes->boxes, _shapes->balls, *frame);
 
 	// The kernel's spheres must be the spec's: match them at a few
 	// configurations, by radius and base-frame center.
@@ -138,50 +140,85 @@ std::vector<CollisionResult> VampCollisionChecker::CheckBatch(const GraphOfConst
 		const auto& spheres = graph.agent_collision_specs.at(a).spheres;
 		return k >= 0 && k < static_cast<int>(spheres.size()) ? spheres[k].body : std::string("?");
 	};
-	// The scene agents' spheres join the obstacles' balls.
-	std::vector<VampEnvironment::Ball> balls = _shapes->balls;
+	// The scene agents' spheres, (other agent, its sphere index) each.
+	std::vector<Sphere> others;
+	std::vector<std::pair<int, int>> owners;
 	for (const auto& [other, q] : scene.others)
-		for (const Sphere& t : Spheres(graph, other, q))
-			balls.push_back({F3(t.center), static_cast<float>(t.radius + 2 * _inflation), 0.0f,
-					 fmt::format("agent {} {}", other, body(other, t.index))});
+		for (const Sphere& t : Spheres(graph, other, q)) {
+			others.push_back({t.center, t.radius + 2 * _inflation, t.index});
+			owners.emplace_back(other, t.index);
+		}
+	auto other_name = [&](int b) { return fmt::format("agent {} {}", owners[b].first, body(owners[b].first, owners[b].second)); };
 	std::vector<CollisionResult> results(configurations.size());
 
 	if (_robots.count(agent)) {
 		const Placed& placed = Place(graph, agent);
-		const VampEnvironment environment(_shapes->boxes, balls, *placed.base_from_world);
+		const VampFrame& f = *placed.base_from_world;
+		std::vector<std::array<float, 4>> balls;
+		for (const Sphere& t : others) {
+			std::array<float, 4> b{};
+			for (int i = 0; i < 3; ++i)
+				b[i] = f.rotation[3 * i] * static_cast<float>(t.center.x()) + f.rotation[3 * i + 1] * static_cast<float>(t.center.y()) +
+				       f.rotation[3 * i + 2] * static_cast<float>(t.center.z()) + f.translation[i];
+			b[3] = static_cast<float>(t.radius);
+			balls.push_back(b);
+		}
 		const int d = placed.robot->dimension();
 		std::vector<float> flat;
 		flat.reserve(configurations.size() * d);
 		for (const Eigen::VectorXd& q : configurations)
 			for (int j = 0; j < d; ++j) flat.push_back(static_cast<float>(q(j)));
-		const auto checks = placed.robot->Check(environment, flat);
+		const auto checks = placed.robot->Check(*placed.obstacles, balls, flat, _explain);
 		for (size_t c = 0; c < checks.size(); ++c) {
 			if (checks[c].free) continue;
+			if (!_explain) {
+				results[c] = {false, "collision"};
+				continue;
+			}
 			const std::string what = body(agent, placed.spec_index.at(checks[c].sphere));
-			results[c] = {false, checks[c].hit.empty()
-						     ? fmt::format("agent {} {} vs {} (self)", agent, what,
-								   body(agent, placed.spec_index.at(checks[c].other)))
-						     : fmt::format("agent {} {} vs {}", agent, what, checks[c].hit)};
+			if (checks[c].ball >= 0)
+				results[c] = {false, fmt::format("agent {} {} vs {}", agent, what, other_name(checks[c].ball))};
+			else if (checks[c].other >= 0)
+				results[c] = {false, fmt::format("agent {} {} vs {} (self)", agent, what,
+								 body(agent, placed.spec_index.at(checks[c].other)))};
+			else
+				results[c] = {false, fmt::format("agent {} {} vs {}", agent, what, checks[c].hit)};
 		}
 		return results;
 	}
 
-	const VampEnvironment environment(_shapes->boxes, balls);
 	std::vector<float> x, y, z, r;
 	std::vector<std::pair<int, int>> owner;  // (configuration, sphere index)
+	std::vector<Sphere> mine;
 	for (size_t c = 0; c < configurations.size(); ++c)
 		for (const Sphere& s : Spheres(graph, agent, configurations[c])) {
 			const auto p = F3(s.center);
 			x.push_back(p[0]), y.push_back(p[1]), z.push_back(p[2]);
 			r.push_back(static_cast<float>(s.radius));
 			owner.emplace_back(static_cast<int>(c), s.index);
+			mine.push_back(s);
 		}
 	if (x.empty()) return results;
-	const auto hits = environment.FirstHits(x, y, z, r);
+	std::vector<std::string> names;
+	std::vector<bool> hit;
+	if (_explain) {
+		names = _world->FirstHits(x, y, z, r);
+		for (const auto& n : names) hit.push_back(!n.empty());
+	} else {
+		hit = _world->Hits(x, y, z, r);
+	}
 	for (size_t i = 0; i < x.size(); ++i) {
 		CollisionResult& result = results[owner[i].first];
-		if (result.free && !hits[i].empty())
-			result = {false, fmt::format("agent {} {} vs {}", agent, body(agent, owner[i].second), hits[i])};
+		if (!result.free) continue;
+		int ball = -1;
+		if (!hit[i])
+			for (size_t b = 0; b < others.size() && ball < 0; ++b)
+				if ((mine[i].center - others[b].center).norm() < mine[i].radius + others[b].radius) ball = static_cast<int>(b);
+		if (!hit[i] && ball < 0) continue;
+		if (!_explain) result = {false, "collision"};
+		else
+			result = {false, fmt::format("agent {} {} vs {}", agent, body(agent, owner[i].second),
+						     ball >= 0 ? other_name(ball) : names[i])};
 	}
 	return results;
 }

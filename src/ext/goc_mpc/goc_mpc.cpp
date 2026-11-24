@@ -752,10 +752,13 @@ void init_submodule_goc_mpc(py::module_& m) {
                      py::arg("configurations"), py::arg("scene"));
         py::class_<VampCollisionChecker, CollisionChecker, std::shared_ptr<VampCollisionChecker>>(
                 goc_mpc, "VampCollisionChecker")
-                // robots: agent -> compiled VAMP robot (robot_names()).
-                .def(py::init<const ObstacleSet&, double, std::map<int, std::string>>(), py::arg("obstacles"),
-                     py::arg("inflation") = 0.0, py::arg("robots") = std::map<int, std::string>{})
+                // robots: agent -> compiled VAMP robot (robot_names()). explain:
+                // name what each colliding configuration hit (slower).
+                .def(py::init<const ObstacleSet&, double, std::map<int, std::string>, bool>(), py::arg("obstacles"),
+                     py::arg("inflation") = 0.0, py::arg("robots") = std::map<int, std::string>{},
+                     py::arg("explain") = false)
                 .def_property_readonly("inflation", &VampCollisionChecker::inflation)
+                .def_property_readonly("explain", &VampCollisionChecker::explain)
                 .def_property_readonly("robots", &VampCollisionChecker::robots)
                 .def_static("robot_names", &VampRobot::Names);
         py::enum_<LocalNLPSolver>(goc_mpc, "LocalNLPSolver")

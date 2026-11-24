@@ -142,6 +142,29 @@ std::vector<std::string> VampEnvironment::FirstHits(const std::vector<float>& x,
 	return hits;
 }
 
+std::vector<bool> VampEnvironment::Hits(const std::vector<float>& x, const std::vector<float>& y,
+				       const std::vector<float>& z, const std::vector<float>& r) const {
+	const std::size_t n = x.size();
+	std::vector<bool> hits(n, false);
+	for (std::size_t begin = 0; begin < n; begin += kLanes) {
+		alignas(Lanes::S::Alignment) std::array<float, kLanes> lx, ly, lz, lr;
+		for (std::size_t k = 0; k < kLanes; ++k) {
+			const std::size_t i = std::min(begin + k, n - 1);
+			lx[k] = x[i], ly[k] = y[i], lz[k] = z[i], lr[k] = r[i];
+		}
+		const Lanes vx(lx.data(), true), vy(ly.data(), true), vz(lz.data(), true), vr(lr.data(), true);
+		for (const MarginGroup& group : _impl->groups) {
+			if (!vamp::sphere_environment_in_collision(group.environment, vx, vy, vz, vr + group.margin)) continue;
+			for (std::size_t k = 0; k < kLanes && begin + k < n; ++k)
+				if (!hits[begin + k] &&
+				    vamp::sphere_environment_in_collision(group.environment, Lanes::fill(lx[k]), Lanes::fill(ly[k]),
+									   Lanes::fill(lz[k]), Lanes::fill(lr[k] + group.margin)))
+					hits[begin + k] = true;
+		}
+	}
+	return hits;
+}
+
 const void* VampRobot::KernelEnvironment(const VampEnvironment& environment) { return &environment._impl->grown; }
 
 namespace {
@@ -165,12 +188,13 @@ public:
 		return spheres;
 	}
 
-	std::vector<Result> Check(const VampEnvironment& environment,
-				  const std::vector<float>& configurations) const override {
+	std::vector<Result> Check(const VampEnvironment& environment, const std::vector<std::array<float, 4>>& balls,
+				  const std::vector<float>& configurations, bool explain) const override {
 		const auto& env = *static_cast<const vamp::collision::Environment<Lanes>*>(KernelEnvironment(environment));
 		const std::size_t d = Robot::dimension, n = configurations.size() / d;
 		std::vector<Result> results(n);
 		for (std::size_t begin = 0; begin < n; begin += kLanes) {
+			const std::size_t end = std::min(begin + kLanes, n);
 			// One configuration per lane; a short last chunk repeats its last.
 			Block block;
 			for (std::size_t j = 0; j < d; ++j) {
@@ -178,19 +202,45 @@ public:
 				for (std::size_t k = 0; k < kLanes; ++k) lane[k] = configurations[std::min(begin + k, n - 1) * d + j];
 				block[j] = Lanes(lane.data(), true);
 			}
-			if (Robot::template fkcc<kLanes>(env, block)) continue;
-			for (std::size_t c = begin; c < std::min(begin + kLanes, n); ++c) {
-				Block one;
-				for (std::size_t j = 0; j < d; ++j) one[j] = Lanes::fill(configurations[c * d + j]);
-				if (Robot::template fkcc<kLanes>(env, one)) continue;
-				Result& result = results[c];
-				result.free = false;
-				const auto debug = Robot::template fkcc_debug<kLanes>(env, one);
-				for (std::size_t s = 0; s < debug.first.size() && result.sphere < 0; ++s)
-					if (!debug.first[s].empty()) result.sphere = static_cast<int>(s), result.hit = debug.first[s].front();
-				if (result.sphere < 0 && !debug.second.empty())
-					result.sphere = static_cast<int>(debug.second.front().first),
-					result.other = static_cast<int>(debug.second.front().second);
+			// The environment and self-collision: the whole block at once,
+			// each configuration alone only when the block collides.
+			if (!Robot::template fkcc<kLanes>(env, block))
+				for (std::size_t c = begin; c < end; ++c) {
+					Block one;
+					for (std::size_t j = 0; j < d; ++j) one[j] = Lanes::fill(configurations[c * d + j]);
+					if (Robot::template fkcc<kLanes>(env, one)) continue;
+					Result& result = results[c];
+					result.free = false;
+					if (!explain) continue;
+					const auto debug = Robot::template fkcc_debug<kLanes>(env, one);
+					for (std::size_t s = 0; s < debug.first.size() && result.sphere < 0; ++s)
+						if (!debug.first[s].empty())
+							result.sphere = static_cast<int>(s), result.hit = debug.first[s].front();
+					if (result.sphere < 0 && !debug.second.empty())
+						result.sphere = static_cast<int>(debug.second.front().first),
+						result.other = static_cast<int>(debug.second.front().second);
+				}
+			if (balls.empty()) continue;
+			// The balls: every configuration still free, sphere by sphere.
+			typename Robot::template Spheres<kLanes> spheres;
+			Robot::template sphere_fk<kLanes>(block, spheres);
+			std::array<std::array<float, kLanes>, Robot::n_spheres> sx, sy, sz, sr;
+			for (std::size_t i = 0; i < Robot::n_spheres; ++i) {
+				sx[i] = spheres.x[i].to_array(), sy[i] = spheres.y[i].to_array();
+				sz[i] = spheres.z[i].to_array(), sr[i] = spheres.r[i].to_array();
+			}
+			for (std::size_t c = begin; c < end; ++c) {
+				if (!results[c].free) continue;
+				const std::size_t k = c - begin;
+				for (std::size_t i = 0; i < Robot::n_spheres && results[c].free; ++i)
+					for (std::size_t b = 0; b < balls.size(); ++b) {
+						const float dx = sx[i][k] - balls[b][0], dy = sy[i][k] - balls[b][1], dz = sz[i][k] - balls[b][2];
+						const float reach = sr[i][k] + balls[b][3];
+						if (dx * dx + dy * dy + dz * dz < reach * reach) {
+							results[c] = {false, static_cast<int>(i), -1, static_cast<int>(b), {}};
+							break;
+						}
+					}
 			}
 		}
 		return results;

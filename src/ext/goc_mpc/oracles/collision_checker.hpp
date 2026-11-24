@@ -56,11 +56,17 @@ struct VampFrame;
 // same Drake-plant sphere model GraphShortPathMPC uses -- queried against
 // the same shapes, without self-collision. An agent with neither has no
 // spheres and never collides. `inflation` grows every sphere.
+//
+// The obstacles are held in a VAMP environment built once (per agent, in its
+// robot's base frame); the scene agents' spheres are checked against the
+// agent's spheres directly. With `explain`, a colliding result's `hit` says
+// what collided (a link and the obstacle, agent link or own link it hit);
+// without, it is just "collision", which skips naming the shapes.
 class VampCollisionChecker : public CollisionChecker {
 public:
 	// Copies the obstacle set's spheres and boxes.
 	explicit VampCollisionChecker(const ObstacleSet& obstacles, double inflation = 0.0,
-				      std::map<int, std::string> robots = {});
+				      std::map<int, std::string> robots = {}, bool explain = false);
 	~VampCollisionChecker() override;
 
 	std::vector<CollisionResult> CheckBatch(const GraphOfConstraints& graph, int agent,
@@ -69,6 +75,7 @@ public:
 
 	double inflation() const { return _inflation; }
 	const std::map<int, std::string>& robots() const { return _robots; }
+	bool explain() const { return _explain; }
 
 private:
 	struct Sphere {
@@ -80,6 +87,8 @@ private:
 	struct Placed {
 		std::shared_ptr<const VampRobot> robot;
 		std::shared_ptr<const VampFrame> base_from_world;
+		// The obstacles in the robot's base frame.
+		std::shared_ptr<const VampEnvironment> obstacles;
 		// The spec sphere each kernel sphere is.
 		std::vector<int> spec_index;
 	};
@@ -90,6 +99,9 @@ private:
 	std::unique_ptr<Shapes> _shapes;
 	double _inflation;
 	std::map<int, std::string> _robots;
+	bool _explain;
+	// The obstacles in the world frame, for agents without a VAMP robot.
+	std::shared_ptr<const VampEnvironment> _world;
 	mutable std::mutex _mutex;
 	// Idle sphere models per (graph, agent): a model's Eval isn't
 	// reentrant, so each concurrent caller takes its own.
