@@ -135,11 +135,52 @@ def test_relation_across_an_edge():
     graph.add_assignable_hold(a, b, r0, [0])
     box_b, r1_c = graph.u_object_q(0), graph.v_var_agent_q(r1)
     graph.add_edge_constraint(b, c, logical_and(r1_c[0] == box_b[0] + 0.5, r1_c[1] == box_b[1]))
-    # A variable is a subgraph's only through a node constraint or a hold.
-    graph.add_constraint(c, graph.var_agent_q(r1)[1] <= 4.0)
-    _, coupled = couplings(graph)
-    assert coupled == [[r0, r1]], coupled
+    for dependency_couplings in (True, False):
+        guess, coupled = couplings(graph, dependency_couplings)
+        assert coupled == [[r0, r1]], coupled
+        j = dict(guess.assignments)[r1]
+        assert np.allclose(guess.X[c][2 * j:2 * j + 2], [2.5, 1.0]), guess.X[c]
     print(f"[dependency couplings] relation across an edge: {coupled}")
+
+
+def test_two_variable_node_constraint():
+    """r1 appears only in a node constraint that also reads r0: it's still
+    a variable of the solve, coupled to r0."""
+    graph = make_graph()
+    a, b = graph.add_nodes(2, ["a", "b"])
+    graph.add_edge(a, b, True)
+    r0, r1 = graph.add_variable(), graph.add_variable()
+    graph.add_constraint(a, at(graph.var_agent_q(r0), (1.0, 0.0)))
+    q0, q1 = graph.var_agent_q(r0), graph.var_agent_q(r1)
+    graph.add_constraint(b, logical_and(q1[0] == q0[0] + 1.0, q1[1] == q0[1]))
+    for dependency_couplings in (True, False):
+        guess, coupled = couplings(graph, dependency_couplings)
+        assert coupled == [[r0, r1]], coupled
+        assert r1 in dict(guess.assignments), guess.assignments
+    print(f"[dependency couplings] two-variable node constraint: {coupled}")
+
+
+def test_edge_from_a_completed_node():
+    """Only b remains: r1 at b stands 1 beside where r0's agent is now (an
+    edge from a, done, reads it at x0). r0 has no remaining node, yet the
+    edge couples it to r1."""
+    graph = make_graph()
+    a, b = graph.add_nodes(2, ["a", "b"])
+    graph.add_edge(a, b, True)
+    r0, r1 = graph.add_variable(), graph.add_variable()
+    graph.add_constraint(a, at(graph.var_agent_q(r0), (1.0, 0.0)))
+    r0_a, r1_b = graph.u_var_agent_q(r0), graph.v_var_agent_q(r1)
+    graph.add_edge_constraint(a, b, logical_and(r1_b[0] == r0_a[0] + 1.0, r1_b[1] == r0_a[1]))
+    for dependency_couplings in (True, False):
+        oracle = PropagationOracle({}, per_coupling=True, dependency_couplings=dependency_couplings)
+        guess = oracle.initialize_graph(graph, [b], X0)
+        assert guess.success, guess.violations
+        coupled = sorted(sorted(c.variables) for c in guess.couplings if len(c.variables))
+        assert coupled == [[r0, r1]], coupled
+        asg = dict(guess.assignments)
+        r1_q = guess.X[0][2 * asg[r1]:2 * asg[r1] + 2]
+        assert np.allclose(r1_q, X0[2 * asg[r0]:2 * asg[r0] + 2] + [1.0, 0.0]), (asg, r1_q)
+    print(f"[dependency couplings] edge from a completed node: {coupled}")
 
 
 if __name__ == "__main__":
@@ -149,4 +190,6 @@ if __name__ == "__main__":
     test_exact_placement_cuts_the_chain()
     test_band_placement_keeps_the_chain()
     test_relation_across_an_edge()
+    test_two_variable_node_constraint()
+    test_edge_from_a_completed_node()
     print("all passed")

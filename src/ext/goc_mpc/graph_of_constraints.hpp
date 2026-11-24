@@ -1441,6 +1441,23 @@ struct SubgraphOfConstraints {
 				}
 			}
 		}
+
+		// Every other variable a remaining node or edge constraint references
+		// (a multi-variable node constraint's, an edge constraint's u_/v_ or
+		// plain placeholders), after the ones above.
+		auto add_referenced = [&](const drake::symbolic::Formula& f) {
+			const drake::symbolic::Variables free_vars = f.GetFreeVariables();
+			std::set<int> vars;
+			for (const auto* family : {&graph->_var_agent_q, &graph->_var_agent_q_u, &graph->_var_agent_q_v})
+				for (int var : family->KeysReferencedBy(free_vars)) vars.insert(var);
+			for (const auto* family : {&graph->_var_agent_link_pos, &graph->_var_agent_link_rot})
+				for (const auto& key : family->KeysReferencedBy(free_vars)) vars.insert(key.first);
+			for (int var : vars)
+				if (!_variable_to_subgraph_variable_id.contains(var))
+					_variable_to_subgraph_variable_id[var] = num_subgraph_variables++;
+		};
+		for (const auto& [phi_id, rec] : _subgraph_symbolic_ops) add_referenced(rec.formula);
+		for (const auto& [phi_id, rec] : _subgraph_symbolic_edge_ops) add_referenced(rec.formula);
 	}
 
 	const std::map<int, SymbolicNodeConstraint>& get_subgraph_symbolic_ops() const {
