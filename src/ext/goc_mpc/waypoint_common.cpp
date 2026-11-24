@@ -204,24 +204,28 @@ RoutingPresolve BuildRoutingPresolve(const GraphOfConstraints& graph,
 		const int sg_u = subgraph.subgraph_id(uv.first), sg_v = subgraph.subgraph_id(uv.second);
 		if (sg_u >= 0 && sg_v >= 0 && sg_u != sg_v) p.conditional.push_back({sg_u, sg_v, formula});
 	}
+	// Per conditional ordering: the assignable variables and the binaries its
+	// condition reads.
+	std::vector<std::set<int>> cond_vars(p.conditional.size()), cond_binaries(p.conditional.size());
+	for (size_t k = 0; k < p.conditional.size(); ++k)
+		for (const auto& v : p.conditional[k].cond.GetFreeVariables()) {
+			if (const auto it = graph._sym_id_to_variable_id.find(v.get_id()); it != graph._sym_id_to_variable_id.end())
+				cond_vars[k].insert(it->second);
+			if (const auto b = graph._sym_id_to_binary_cond_id.find(v.get_id());
+			    b != graph._sym_id_to_binary_cond_id.end())
+				cond_binaries[k].insert(b->second);
+		}
 	for (auto r = owners.begin(); r != owners.end(); ++r)
 		for (auto s = std::next(r); s != owners.end(); ++s) {
 			std::vector<int> candidates;
 			std::set<int> binaries;
 			for (int k = 0; k < static_cast<int>(p.conditional.size()); ++k) {
 				// Only conditions on these two variables' assignments.
-				const auto free_vars = p.conditional[k].cond.GetFreeVariables();
-				if (std::any_of(free_vars.begin(), free_vars.end(), [&](const drake::symbolic::Variable& v) {
-					    const auto it = graph._sym_id_to_variable_id.find(v.get_id());
-					    return it != graph._sym_id_to_variable_id.end() && it->second != *r && it->second != *s;
-				    }) ||
+				if (std::any_of(cond_vars[k].begin(), cond_vars[k].end(), [&](int var) { return var != *r && var != *s; }) ||
 				    EvaluateCondition(p.conditional[k].cond, graph, *r, *s, {}) == Tri::kFalse)
 					continue;
 				candidates.push_back(k);
-				for (const auto& v : p.conditional[k].cond.GetFreeVariables()) {
-					const auto b = graph._sym_id_to_binary_cond_id.find(v.get_id());
-					if (b != graph._sym_id_to_binary_cond_id.end()) binaries.insert(b->second);
-				}
+				binaries.insert(cond_binaries[k].begin(), cond_binaries[k].end());
 			}
 			if (candidates.empty()) continue;
 			const std::vector<int> bin(binaries.begin(), binaries.end());

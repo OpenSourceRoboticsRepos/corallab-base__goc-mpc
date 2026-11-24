@@ -96,10 +96,12 @@ CouplingEntities HoldEntities(const HoldDeclaration& hold) {
 }
 
 std::vector<VariableCoupling> DetectVariableCouplings(const GraphOfConstraints& graph,
-						      const SubgraphOfConstraints& subgraph) {
+						      const SubgraphOfConstraints& subgraph,
+						      const RoutingPresolve* given) {
 	const int n_objects = graph.num_objects, n_agents = graph.num_agents;
 	Entities ent(graph.num_variables, n_objects, n_agents);
-	const RoutingPresolve presolve = BuildRoutingPresolve(graph, subgraph);
+	const RoutingPresolve built = given ? RoutingPresolve{} : BuildRoutingPresolve(graph, subgraph);
+	const RoutingPresolve& presolve = given ? *given : built;
 	std::vector<int> node_of(subgraph.num_nodes(), -1);
 	for (int u = 0; u < graph.structure.num_nodes(); ++u)
 		if (subgraph.structure.contains_node(u)) node_of[subgraph.subgraph_id(u)] = u;

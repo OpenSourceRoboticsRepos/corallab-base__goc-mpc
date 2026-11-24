@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "../graph_of_constraints.hpp"
+#include "../waypoint_common.hpp"
 
 // The assignable variables, objects and fixed agents a relation references.
 struct CouplingEntities {
@@ -45,5 +46,7 @@ CouplingEntities HoldEntities(const HoldDeclaration& hold);
 
 // The couplings of `subgraph`'s entities, by smallest variable, then object,
 // then agent. Every entity is in exactly one, alone when nothing couples it.
+// `presolve`: the subgraph's, if already built.
 std::vector<VariableCoupling> DetectVariableCouplings(const GraphOfConstraints& graph,
-						      const SubgraphOfConstraints& subgraph);
+						      const SubgraphOfConstraints& subgraph,
+						      const RoutingPresolve* presolve = nullptr);

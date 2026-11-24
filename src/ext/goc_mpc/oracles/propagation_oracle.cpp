@@ -61,8 +61,13 @@ struct Relation {
 	// False for a static hold's band: its values prove nothing.
 	bool exact = true;
 	std::set<Pair> deps;
-	std::string where;
+	// What it came from (owned by the Template), and whether it is a
+	// promoted check.
+	const std::string* where = nullptr;
+	bool promoted = false;
 };
+
+std::string Where(const Relation& rel) { return rel.promoted ? *rel.where + " (promoted)" : *rel.where; }
 
 // An atom the oracle doesn't solve, only evaluates: e == 0 or e <= 0, its
 // placeholders bound to cells.
@@ -70,7 +75,7 @@ struct Check {
 	Expression e;
 	bool equality;
 	std::vector<std::pair<Variable, int>> bind;
-	std::string where;
+	const std::string* where = nullptr;
 };
 
 // A value and what it was derived from: assignment pairs, choices (by
@@ -142,353 +147,243 @@ void Merge(std::set<T>* into, const std::set<T>& from) {
 	into->insert(from.begin(), from.end());
 }
 
-// An assignment's relations, read once; Run propagates them for one
-// setting of the choices. With a `scope`, only that coupling's: its
-// variables' and fixed agents' visits, the relations covering only its
-// entities, and its objects' stationarity.
-class Model {
-public:
-	struct Context {
-		const GraphOfConstraints& g;
-		const SubgraphOfConstraints& sub;
-		const RoutingPresolve& pre;
-		const std::vector<int>& node_of;
-		const std::vector<int>& rank;
-		const InitializationRequest& req;
-		const std::map<int, std::shared_ptr<IkSolver>>& ik;
-		const CollisionChecker* checker;
-		int samples;
-		double tol;
-		const std::set<int>& local_agents;
-		LocalNLPSolver local_solver;
+// A placeholder of an atom as read before the assignment is known: a cell
+// of an object, a fixed agent or a role (the agent an assignable variable
+// takes), a constant, or what drops the atom.
+struct Slot {
+	enum Kind {
+		kObject,        // object `owner`'s component at sg
+		kAgent,         // fixed agent `owner`'s configuration component at sg, if it visits
+		kLink,          // fixed agent `owner`'s FK link component at sg, if it visits
+		kRole,          // the configuration component of variable `owner`'s agent at sg
+		kRoleLink,      // ... its FK link component
+		kConstant,      // `constant`
+		kRoleConstant,  // variable `owner`'s agent's x0 configuration component
+		kSkip,          // the atom is dropped (a variable with no subgraph row)
+		kUnreadable,    // not a placeholder the oracle reads
 	};
+	Kind kind = kUnreadable;
+	int sg = -1, owner = -1, component = 0;
+	std::string link;
+	double constant = kNaN;
+};
 
-	Model(const Context& context, const std::map<int, int>& assignment, const VariableCoupling* scope = nullptr)
-		: c(context), g(context.g), sub(context.sub), asg(assignment), scope(scope), wd(context.g.workspace_dim),
-		  n_V(context.sub.num_nodes()) {
-		visits.resize(n_V);
-		for (int sg = 0; sg < n_V; ++sg) {
-			for (int j : c.pre.required_at[sg])
-				if (InScope({}, {}, {j})) visits[sg].insert(j);
-			for (int var : c.pre.roles_at[sg]) {
-				if (!InScope({var}, {}, {})) continue;
-				const auto it = asg.find(var);
-				if (it != asg.end()) visits[sg].insert(it->second);
-			}
-		}
+// One atom (==, <= or >=) of a formula, its placeholders classified.
+struct TemplateAtom {
+	Formula atom;
+	// False for an atom of another kind (it is unresolved).
+	bool supported = true;
+	bool equality = false;
+	// e's variables, in GetVariables order.
+	std::vector<std::pair<Variable, Slot>> slots;
+	// With a kRoleConstant slot: e is lhs - rhs, substituted and decomposed
+	// per assignment. Else e has its constants substituted, and when it is
+	// affine in its other slots, `a` (in slot order) and `b` decompose it.
+	bool deferred = false;
+	Expression e;
+	bool affine = false;
+	Eigen::RowVectorXd a;
+	double b = 0.0;
+};
+
+// A formula as read at one place (a node, an edge endpoint, or an edge).
+struct TemplateReading {
+	CouplingEntities entities;
+	bool exact = true;
+	std::string where;
+	std::vector<TemplateAtom> atoms;
+};
+
+struct TemplateHold {
+	const HoldDeclaration* hold;
+	CouplingEntities entities;
+	std::string where;
+	int sg_u, sg_v;
+};
+
+// An ungated stationarity span: object o keeps its state from sg_a (-1:
+// x0) to sg_b.
+struct TemplateSpan {
+	int o, sg_a, sg_b;
+	std::string where;
+};
+
+// The subgraph's constraints, read once per request: what every Model
+// binds to its assignment.
+class Template {
+public:
+	Template(const GraphOfConstraints& g, const SubgraphOfConstraints& sub, const InitializationRequest& req,
+		 const std::vector<int>& rank)
+		: g(g), sub(sub), req(req), wd(g.workspace_dim) {
+		const int n_V = sub.num_nodes();
 		order.resize(n_V);
 		for (int sg = 0; sg < n_V; ++sg) order[sg] = sg;
-		std::sort(order.begin(), order.end(), [&](int a, int b) { return c.rank[a] < c.rank[b]; });
+		std::sort(order.begin(), order.end(), [&](int a, int b) { return rank[a] < rank[b]; });
 		for (int p = 0; p < g.num_params(); ++p) {
 			const auto& vars = g._param.Vars(p);
 			for (int k = 0; k < vars.size(); ++k) params[vars(k)] = g.view_param_values()(p);
 		}
 		for (int j = 0; j < g.num_agents; ++j) agent_ph.push_back(g._agent_q.Vars(j));
-		for (int sg = 0; sg < n_V; ++sg)
-			for (int j : visits[sg])
-				for (int k = 0; k < g.robot_ambient_dim(j); ++k) CellId(Cell::kConfig, sg, j, k);
-		for (int sg = 0; sg < n_V; ++sg)
-			for (int o = 0; o < g.num_objects; ++o)
-				for (int k = 0; k < g.object_ambient_dim(o); ++k) CellId(Cell::kObject, sg, o, k);
+		for (int o = 0; o < g.num_objects; ++o) {
+			object_offset.push_back(object_width);
+			object_width += g.object_ambient_dim(o);
+		}
+		link_ids.emplace("ee", 0);
+		for (const auto& [key, fk] : g.robot_symbolic_fk) link_ids.emplace(key.second, 0);
 		ReadConstraints();
+		ReadHolds();
+		ReadStationarity();
+		int id = 0;
+		for (auto& [name, lid] : link_ids) lid = id++;
 	}
 
-	Outcome Run(const std::vector<int>& idx) const;
-
-	std::vector<std::string> unresolved;
-
-private:
-	friend class Runner;
-	const Context& c;
-	const GraphOfConstraints& g;
-	const SubgraphOfConstraints& sub;
-	const std::map<int, int> asg;
-	const VariableCoupling* scope;
-	const int wd, n_V;
-
-	bool InScope(const CouplingEntities& e) const { return scope == nullptr || scope->covers(e); }
-	bool InScope(std::set<int> vars, std::set<int> objects, std::set<int> agents) const {
-		return InScope(CouplingEntities{std::move(vars), std::move(objects), std::move(agents)});
-	}
-
-	std::vector<std::set<int>> visits;
 	// Subgraph nodes in the order of the hard orderings.
 	std::vector<int> order;
-	Substitution params;
 	std::vector<drake::VectorX<Variable>> agent_ph;
-	std::vector<Cell> cells;
-	std::map<std::tuple<int, int, int, std::string, int>, int> index;
-	// Per (sg, agent): the FK links with cells.
-	std::map<std::pair<int, int>, std::set<std::string>> links;
-	std::vector<Relation> relations;
-	std::vector<Check> checks;
+	std::vector<TemplateReading> readings;
+	std::vector<TemplateHold> holds;
+	std::vector<TemplateSpan> spans;
+	// Every FK link name a cell may have, numbered in name order; per
+	// object, its first component's offset in a node's object components.
+	std::map<std::string, int> link_ids;
+	std::vector<int> object_offset;
+	int object_width = 0;
 
-	int LinkWidth() const { return wd + wd * wd; }
+private:
+	const GraphOfConstraints& g;
+	const SubgraphOfConstraints& sub;
+	const InitializationRequest& req;
+	const int wd;
+	Substitution params;
 
-	int Find(Cell::Kind kind, int sg, int owner, int component, const std::string& link = "") const {
-		const auto it = index.find(std::make_tuple(static_cast<int>(kind), sg, owner, link, component));
-		return it == index.end() ? -1 : it->second;
-	}
-
-	int CellId(Cell::Kind kind, int sg, int owner, int component, const std::string& link = "") {
-		const int found = Find(kind, sg, owner, component, link);
-		if (found >= 0) return found;
-		Cell cell{kind, sg, owner, component, link};
-		if (kind == Cell::kObject) {
-			cell.lb = g._global_x_lb(g.object_col_offset(owner) + component);
-			cell.ub = g._global_x_ub(g.object_col_offset(owner) + component);
-		} else if (kind == Cell::kConfig) {
-			cell.lb = g._global_x_lb(g.agent_col_offset(owner) + component);
-			cell.ub = g._global_x_ub(g.agent_col_offset(owner) + component);
-		} else {
-			links[{sg, owner}].insert(link);
-		}
-		cells.push_back(cell);
-		const int id = static_cast<int>(cells.size()) - 1;
-		index.emplace(std::make_tuple(static_cast<int>(kind), sg, owner, link, component), id);
-		return id;
-	}
-
-	std::string Name(int id) const {
-		const Cell& cell = cells[id];
-		const int node = c.node_of[cell.sg];
-		switch (cell.kind) {
-		case Cell::kObject:
-			return fmt::format("node {} object {}[{}]", node, cell.owner, cell.component);
-		case Cell::kConfig:
-			return fmt::format("node {} agent {} q[{}]", node, cell.owner, cell.component);
-		default:
-			return cell.component < wd
-				? fmt::format("node {} agent {} {} pos[{}]", node, cell.owner, cell.link, cell.component)
-				: fmt::format("node {} agent {} {} rot[{}]", node, cell.owner, cell.link, cell.component - wd);
-		}
-	}
-
-	///////////////////////////////////////////////////////////////////////
-	//                            Reading                                //
-	///////////////////////////////////////////////////////////////////////
-
-	Resolved Agent(int sg, int j, int k) {
-		if (!visits[sg].contains(j)) return {Resolved::kSkip};
-		return {Resolved::kCell, CellId(Cell::kConfig, sg, j, k)};
-	}
-	Resolved Link(int sg, int j, const std::string& link, int k) {
-		if (!visits[sg].contains(j)) return {Resolved::kSkip};
-		return {Resolved::kCell, CellId(Cell::kLink, sg, j, k, link)};
-	}
-	Resolved Holder(int var, const std::function<Resolved(int)>& at) {
-		if (sub.subgraph_variable_id(var) < 0) return {Resolved::kSkip};
-		const auto it = asg.find(var);
-		if (it == asg.end()) return {Resolved::kUnreadable};
-		Resolved r = at(it->second);
-		r.dep = Pair{var, it->second};
-		return r;
+	Slot Role(int var, Slot s) const {
+		if (sub.subgraph_variable_id(var) < 0) return {Slot::kSkip};
+		s.owner = var;
+		return s;
 	}
 
 	// A plain (node-side) placeholder at sg.
-	Resolved Plain(const Variable& v, int sg) {
-		if (const auto hit = g._object_q.Find(v))
-			return {Resolved::kCell, CellId(Cell::kObject, sg, hit->first, hit->second)};
-		if (const auto hit = g._agent_q.Find(v)) return Agent(sg, hit->first, hit->second);
-		if (const auto hit = g._var_agent_q.Find(v))
-			return Holder(hit->first, [&](int j) { return Agent(sg, j, hit->second); });
+	Slot Plain(const Variable& v, int sg) const {
+		if (const auto hit = g._object_q.Find(v)) return {Slot::kObject, sg, hit->first, hit->second};
+		if (const auto hit = g._agent_q.Find(v)) return {Slot::kAgent, sg, hit->first, hit->second};
+		if (const auto hit = g._var_agent_q.Find(v)) return Role(hit->first, {Slot::kRole, sg, -1, hit->second});
 		if (const auto hit = g._agent_link_pos.Find(v))
-			return Link(sg, hit->first.first, hit->first.second, hit->second);
+			return {Slot::kLink, sg, hit->first.first, hit->second, hit->first.second};
 		if (const auto hit = g._agent_link_rot.Find(v))
-			return Link(sg, hit->first.first, hit->first.second, wd + hit->second);
+			return {Slot::kLink, sg, hit->first.first, wd + hit->second, hit->first.second};
 		if (const auto hit = g._var_agent_link_pos.Find(v))
-			return Holder(hit->first.first, [&](int j) { return Link(sg, j, hit->first.second, hit->second); });
+			return Role(hit->first.first, {Slot::kRoleLink, sg, -1, hit->second, hit->first.second});
 		if (const auto hit = g._var_agent_link_rot.Find(v))
-			return Holder(hit->first.first,
-				      [&](int j) { return Link(sg, j, hit->first.second, wd + hit->second); });
-		return {Resolved::kUnreadable};
+			return Role(hit->first.first, {Slot::kRoleLink, sg, -1, wd + hit->second, hit->first.second});
+		return {Slot::kUnreadable};
 	}
 
 	// A relational edge placeholder: u_/v_ families at their endpoint, x0
 	// for an endpoint before this horizon.
-	Resolved Relational(const Variable& v, int sg_u, int sg_v) {
-		auto agent = [&](int sg, int j, int k) -> Resolved {
-			if (sg < 0) return {Resolved::kConstant, -1, c.req.x0(g.agent_col_offset(j) + k)};
-			return Agent(sg, j, k);
+	Slot Relational(const Variable& v, int sg_u, int sg_v) const {
+		auto agent = [&](int sg, int j, int k) -> Slot {
+			if (sg < 0) return {Slot::kConstant, -1, -1, 0, "", req.x0(g.agent_col_offset(j) + k)};
+			return {Slot::kAgent, sg, j, k};
 		};
-		auto object = [&](int sg, int o, int k) -> Resolved {
-			if (sg < 0) return {Resolved::kConstant, -1, c.req.x0(g.object_col_offset(o) + k)};
-			return {Resolved::kCell, CellId(Cell::kObject, sg, o, k)};
+		auto object = [&](int sg, int o, int k) -> Slot {
+			if (sg < 0) return {Slot::kConstant, -1, -1, 0, "", req.x0(g.object_col_offset(o) + k)};
+			return {Slot::kObject, sg, o, k};
+		};
+		auto role = [&](int sg, int var, int k) -> Slot {
+			return Role(var, {sg < 0 ? Slot::kRoleConstant : Slot::kRole, sg, -1, k});
 		};
 		if (const auto hit = g._agent_q_u.Find(v)) return agent(sg_u, hit->first, hit->second);
 		if (const auto hit = g._agent_q_v.Find(v)) return agent(sg_v, hit->first, hit->second);
 		if (const auto hit = g._object_q_u.Find(v)) return object(sg_u, hit->first, hit->second);
 		if (const auto hit = g._object_q_v.Find(v)) return object(sg_v, hit->first, hit->second);
-		if (const auto hit = g._var_agent_q_u.Find(v))
-			return Holder(hit->first, [&](int j) { return agent(sg_u, j, hit->second); });
-		if (const auto hit = g._var_agent_q_v.Find(v))
-			return Holder(hit->first, [&](int j) { return agent(sg_v, j, hit->second); });
-		return {Resolved::kUnreadable};
+		if (const auto hit = g._var_agent_q_u.Find(v)) return role(sg_u, hit->first, hit->second);
+		if (const auto hit = g._var_agent_q_v.Find(v)) return role(sg_v, hit->first, hit->second);
+		return {Slot::kUnreadable};
 	}
 
-	void AddFormula(const Formula& f_raw, const std::function<Resolved(const Variable&)>& resolve, bool exact,
-			const std::string& where) {
+	template <typename Classify>
+	void Read(const Formula& f_raw, const Classify& classify, CouplingEntities entities, bool exact,
+		  std::string where) {
+		TemplateReading reading{std::move(entities), exact, std::move(where), {}};
 		std::vector<Formula> atoms;
 		Atoms(f_raw.Substitute(params), &atoms);
 		for (const Formula& atom : atoms) {
-			Expression e;
-			bool equality = false;
+			TemplateAtom t;
+			t.atom = atom;
 			switch (atom.get_kind()) {
 			case FormulaKind::True:
 				continue;
 			case FormulaKind::Eq:
-				e = drake::symbolic::get_lhs_expression(atom) - drake::symbolic::get_rhs_expression(atom);
-				equality = true;
+				t.e = drake::symbolic::get_lhs_expression(atom) - drake::symbolic::get_rhs_expression(atom);
+				t.equality = true;
 				break;
 			case FormulaKind::Leq:
 			case FormulaKind::Lt:
-				e = drake::symbolic::get_lhs_expression(atom) - drake::symbolic::get_rhs_expression(atom);
+				t.e = drake::symbolic::get_lhs_expression(atom) - drake::symbolic::get_rhs_expression(atom);
 				break;
 			case FormulaKind::Geq:
 			case FormulaKind::Gt:
-				e = drake::symbolic::get_rhs_expression(atom) - drake::symbolic::get_lhs_expression(atom);
+				t.e = drake::symbolic::get_rhs_expression(atom) - drake::symbolic::get_lhs_expression(atom);
 				break;
 			default:
-				unresolved.push_back(fmt::format("{}: {}", where, atom.to_string()));
+				t.supported = false;
+				reading.atoms.push_back(std::move(t));
 				continue;
 			}
+			bool dropped = false;
 			Substitution constants;
-			std::vector<std::pair<Variable, int>> bind;
-			std::set<Pair> deps;
-			bool skip = false, unreadable = false;
-			for (const Variable& v : e.GetVariables()) {
-				const Resolved r = resolve(v);
-				if (r.kind == Resolved::kSkip) { skip = true; break; }
-				if (r.kind == Resolved::kUnreadable) { unreadable = true; break; }
-				if (r.dep) deps.insert(*r.dep);
-				if (r.kind == Resolved::kConstant) { constants[v] = r.constant; continue; }
-				bind.emplace_back(v, r.cell);
+			std::vector<Variable> vars;
+			for (const Variable& v : t.e.GetVariables()) {
+				Slot s = classify(v);
+				if (s.kind == Slot::kSkip || s.kind == Slot::kUnreadable) dropped = true;
+				else if (s.kind == Slot::kRoleConstant) t.deferred = true;
+				else if (s.kind == Slot::kConstant) constants[v] = s.constant;
+				else vars.push_back(v);
+				if (s.kind == Slot::kLink || s.kind == Slot::kRoleLink) link_ids.emplace(s.link, 0);
+				t.slots.emplace_back(v, std::move(s));
 			}
-			if (skip) continue;
-			if (unreadable) {
-				unresolved.push_back(fmt::format("{}: {}", where, atom.to_string()));
-				continue;
+			if (!dropped && !t.deferred) {
+				if (!constants.empty()) t.e = t.e.Substitute(constants);
+				drake::VectorX<Variable> vv(vars.size());
+				for (size_t k = 0; k < vars.size(); ++k) vv(k) = vars[k];
+				t.affine = drake::symbolic::IsAffine(drake::Vector1<Expression>(t.e), Variables(vv));
+				if (t.affine) {
+					Eigen::MatrixXd A(1, vv.size());
+					Eigen::VectorXd b(1);
+					drake::symbolic::DecomposeAffineExpressions(drake::Vector1<Expression>(t.e), vv, &A, &b);
+					t.a = A.row(0);
+					t.b = b(0);
+				}
 			}
-			const Expression ec = constants.empty() ? e : e.Substitute(constants);
-			drake::VectorX<Variable> vars(bind.size());
-			for (size_t k = 0; k < bind.size(); ++k) vars(k) = bind[k].first;
-			if (!drake::symbolic::IsAffine(drake::Vector1<Expression>(ec), Variables(vars))) {
-				checks.push_back({ec, equality, bind, where});
-				continue;
-			}
-			Eigen::MatrixXd A(1, vars.size());
-			Eigen::VectorXd b(1);
-			drake::symbolic::DecomposeAffineExpressions(drake::Vector1<Expression>(ec), vars, &A, &b);
-			std::map<int, double> terms;
-			for (size_t k = 0; k < bind.size(); ++k)
-				if (A(0, k) != 0.0) terms[bind[k].second] += A(0, k);
-			Relation rel;
-			for (const auto& [cell, a] : terms)
-				if (a != 0.0) rel.terms.emplace_back(cell, a);
-			rel.constant = b(0);
-			rel.equality = equality;
-			rel.tolerance = exact ? c.tol : kHoldBand;
-			rel.exact = exact;
-			rel.deps = deps;
-			rel.where = where;
-			if (!equality && rel.terms.size() == 1) {
-				Cell& cell = cells[rel.terms[0].first];
-				const double a = rel.terms[0].second, bound = -rel.constant / a;
-				if (a > 0.0) cell.ub = std::min(cell.ub, bound);
-				else cell.lb = std::max(cell.lb, bound);
-			}
-			relations.push_back(std::move(rel));
+			reading.atoms.push_back(std::move(t));
 		}
-	}
-
-	// The holder's end effector at sg: its "ee" FK link's position cell, or
-	// a free body's leading column (zero beyond them).
-	std::vector<std::pair<int, double>> EECells(int sg, int h, int k) {
-		if (g.robot_symbolic_fk.contains({h, "ee"})) return {{CellId(Cell::kLink, sg, h, k, "ee"), 1.0}};
-		if (k < std::min(EEPositionWidth(&g, h), g.robot_ambient_dim(h))) return {{CellId(Cell::kConfig, sg, h, k), 1.0}};
-		return {};
-	}
-	// ... and at x0.
-	double EEAtX0(int h, int k) {
-		const auto it = g.robot_symbolic_fk.find({h, "ee"});
-		if (it == g.robot_symbolic_fk.end())
-			return k < std::min(EEPositionWidth(&g, h), g.robot_ambient_dim(h)) ? c.req.x0(g.agent_col_offset(h) + k)
-											      : 0.0;
-		Environment env;
-		for (int q = 0; q < agent_ph[h].size(); ++q) env.insert(agent_ph[h](q), c.req.x0(g.agent_col_offset(h) + q));
-		return k < it->second.position.size() ? it->second.position(k).Evaluate(env) : 0.0;
+		readings.push_back(std::move(reading));
 	}
 
 	void ReadConstraints() {
 		for (const auto& [phi_id, rec] : sub.get_subgraph_symbolic_ops()) {
-			if (!InScope(NodeConstraintEntities(g, phi_id, rec))) continue;
 			const int sg = sub.subgraph_id(rec.node);
-			AddFormula(rec.formula, [&](const Variable& v) { return Plain(v, sg); }, true,
-				   fmt::format("node constraint {} at node {}", phi_id, rec.node));
+			Read(rec.formula, [&](const Variable& v) { return Plain(v, sg); }, NodeConstraintEntities(g, phi_id, rec),
+			     true, fmt::format("node constraint {} at node {}", phi_id, rec.node));
 		}
 		for (const auto& [phi_id, rec] : sub.get_subgraph_symbolic_edge_ops()) {
-			if (!InScope(EdgeConstraintEntities(g, rec))) continue;
+			const CouplingEntities entities = EdgeConstraintEntities(g, rec);
 			const std::string where = fmt::format("edge constraint {} on ({}, {})", phi_id, rec.u_node, rec.v_node);
 			const int sg_u = sub.subgraph_id(rec.u_node), sg_v = sub.subgraph_id(rec.v_node);
 			if (rec.along_edge) {
 				for (const int sg : {sg_u, sg_v})
-					if (sg >= 0) AddFormula(rec.formula, [&](const Variable& v) { return Plain(v, sg); }, true, where);
+					if (sg >= 0) Read(rec.formula, [&](const Variable& v) { return Plain(v, sg); }, entities, true, where);
 			} else if (sg_v >= 0) {
-				AddFormula(rec.formula, [&](const Variable& v) { return Relational(v, sg_u, sg_v); }, sg_u >= 0,
-					   where);
+				Read(rec.formula, [&](const Variable& v) { return Relational(v, sg_u, sg_v); }, entities, sg_u >= 0,
+				     where);
 			}
 		}
-		ReadHolds();
-		ReadStationarity();
 	}
 
 	void ReadHolds() {
-		for (const auto& [hold_id, hold] : sub.get_subgraph_hold_ops()) {
-			if (!InScope(HoldEntities(hold))) continue;
-			const std::string where = fmt::format("hold {} on ({}, {})", hold_id, hold.u_node, hold.v_node);
-			const int sg_v = sub.subgraph_id(hold.v_node);
-			if (sg_v < 0) continue;
-			const int sg_u = sub.subgraph_id(hold.u_node);
-			if (hold.rigid) {
-				unresolved.push_back(where + ": rigid holds aren't read");
-				continue;
-			}
-			int h = -1;
-			std::set<Pair> deps;
-			if (hold.robot_ag) {
-				h = *hold.robot_ag;
-			} else {
-				const auto it = asg.find(*hold.var_id);
-				if (it == asg.end()) continue;
-				h = it->second;
-				deps.insert({*hold.var_id, h});
-			}
-			if (!visits[sg_v].contains(h) || (sg_u >= 0 && !visits[sg_u].contains(h))) continue;
-			if (!g.robot_symbolic_fk.contains({h, "ee"}) && !g.robot_is_free_body(h)) {
-				unresolved.push_back(fmt::format("{}: holder {} has no \"ee\" FK", where, h));
-				continue;
-			}
-			for (int o : hold.held_point_ids) {
-				const int w_o = g.object_ambient_dim(o);
-				for (int k = 0; k < wd; ++k) {
-					// obj_v - ee_v - (obj_u - ee_u) = 0.
-					Relation rel;
-					if (k < w_o) rel.terms.emplace_back(CellId(Cell::kObject, sg_v, o, k), 1.0);
-					for (auto [cell, a] : EECells(sg_v, h, k)) rel.terms.emplace_back(cell, -a);
-					if (sg_u >= 0) {
-						if (k < w_o) rel.terms.emplace_back(CellId(Cell::kObject, sg_u, o, k), -1.0);
-						for (auto [cell, a] : EECells(sg_u, h, k)) rel.terms.emplace_back(cell, a);
-					} else {
-						rel.constant = -(k < w_o ? c.req.x0(g.object_col_offset(o) + k) : 0.0) + EEAtX0(h, k);
-					}
-					rel.exact = !hold.robot_ag.has_value();
-					rel.tolerance = rel.exact ? c.tol : kHoldBand;
-					rel.deps = deps;
-					rel.where = where;
-					relations.push_back(std::move(rel));
-				}
-			}
-		}
+		for (const auto& [hold_id, hold] : sub.get_subgraph_hold_ops())
+			holds.push_back({&hold, HoldEntities(hold), fmt::format("hold {} on ({}, {})", hold_id, hold.u_node, hold.v_node),
+					 sub.subgraph_id(hold.u_node), sub.subgraph_id(hold.v_node)});
 	}
 
 	// AddStationaryObjectConstraints' ungated rows: an object no hold may
@@ -516,7 +411,6 @@ private:
 			const int sg_a = node_a >= 0 ? sub.subgraph_id(node_a) : -1;
 			const int sg_b = sub.subgraph_id(node_b);
 			for (int o = 0; o < g.num_objects; ++o) {
-				if (!InScope({}, {o}, {})) continue;
 				bool gated = false;
 				for (const auto& [hold_id, hold] : g.hold_ops) {
 					if (std::find(hold.held_point_ids.begin(), hold.held_point_ids.end(), o) ==
@@ -529,20 +423,356 @@ private:
 					break;
 				}
 				if (gated) continue;
-				for (int k = 0; k < g.object_ambient_dim(o); ++k) {
-					Relation rel;
-					rel.terms.emplace_back(CellId(Cell::kObject, sg_b, o, k), 1.0);
-					if (sg_a >= 0) rel.terms.emplace_back(CellId(Cell::kObject, sg_a, o, k), -1.0);
-					else rel.constant = -c.req.x0(g.object_col_offset(o) + k);
-					rel.tolerance = c.tol;
-					rel.where = node_a >= 0 ? fmt::format("object {} stationary on ({}, {})", o, node_a, node_b)
-								: fmt::format("object {} stationary from x0 to {}", o, node_b);
-					relations.push_back(std::move(rel));
-				}
+				spans.push_back({o, sg_a, sg_b,
+						 node_a >= 0 ? fmt::format("object {} stationary on ({}, {})", o, node_a, node_b)
+							     : fmt::format("object {} stationary from x0 to {}", o, node_b)});
 			}
 		};
 		for (auto edge : sub.structure.edges()) span(edge.u, edge.e->to);
 		for (int v : sub.structure.sources()) span(-1, v);
+	}
+};
+
+// An assignment's relations, bound from the Template; Run propagates them
+// for one setting of the choices. With a `scope`, only that coupling's: its
+// variables' and fixed agents' visits, the relations covering only its
+// entities, and its objects' stationarity.
+class Model {
+public:
+	struct Context {
+		const GraphOfConstraints& g;
+		const SubgraphOfConstraints& sub;
+		const RoutingPresolve& pre;
+		const Template& t;
+		const std::vector<int>& node_of;
+		const std::vector<int>& rank;
+		const InitializationRequest& req;
+		const std::map<int, std::shared_ptr<IkSolver>>& ik;
+		const CollisionChecker* checker;
+		int samples;
+		double tol;
+		const std::set<int>& local_agents;
+		LocalNLPSolver local_solver;
+	};
+
+	Model(const Context& context, const std::map<int, int>& assignment, const VariableCoupling* scope = nullptr)
+		: c(context), g(context.g), sub(context.sub), asg(assignment), scope(scope), wd(context.g.workspace_dim),
+		  n_V(context.sub.num_nodes()), order(context.t.order), agent_ph(context.t.agent_ph) {
+		visits.resize(n_V);
+		for (int sg = 0; sg < n_V; ++sg) {
+			for (int j : c.pre.required_at[sg])
+				if (InScope({}, {}, {j})) visits[sg].insert(j);
+			for (int var : c.pre.roles_at[sg]) {
+				if (!InScope({var}, {}, {})) continue;
+				const auto it = asg.find(var);
+				if (it != asg.end()) visits[sg].insert(it->second);
+			}
+		}
+		const int n_A = g.num_agents;
+		config_base.assign(n_V * n_A, -1);
+		link_cells.assign(static_cast<size_t>(n_V) * n_A * c.t.link_ids.size() * LinkWidth(), -1);
+		for (int sg = 0; sg < n_V; ++sg)
+			for (int j : visits[sg]) {
+				config_base[sg * n_A + j] = static_cast<int>(cells.size());
+				for (int k = 0; k < g.robot_ambient_dim(j); ++k) {
+					const int col = g.agent_col_offset(j) + k;
+					cells.push_back({Cell::kConfig, sg, j, k, "", g._global_x_lb(col), g._global_x_ub(col)});
+				}
+			}
+		object_base = static_cast<int>(cells.size());
+		for (int sg = 0; sg < n_V; ++sg)
+			for (int o = 0; o < g.num_objects; ++o)
+				for (int k = 0; k < g.object_ambient_dim(o); ++k) {
+					const int col = g.object_col_offset(o) + k;
+					cells.push_back({Cell::kObject, sg, o, k, "", g._global_x_lb(col), g._global_x_ub(col)});
+				}
+		for (const TemplateReading& reading : c.t.readings) {
+			if (!InScope(reading.entities)) continue;
+			for (const TemplateAtom& atom : reading.atoms) Bind(atom, reading);
+		}
+		BindHolds();
+		BindStationarity();
+	}
+
+	Outcome Run(const std::vector<int>& idx) const;
+
+	std::vector<std::string> unresolved;
+
+private:
+	friend class Runner;
+	const Context& c;
+	const GraphOfConstraints& g;
+	const SubgraphOfConstraints& sub;
+	const std::map<int, int> asg;
+	const VariableCoupling* scope;
+	const int wd, n_V;
+
+	bool InScope(const CouplingEntities& e) const { return scope == nullptr || scope->covers(e); }
+	bool InScope(std::set<int> vars, std::set<int> objects, std::set<int> agents) const {
+		return InScope(CouplingEntities{std::move(vars), std::move(objects), std::move(agents)});
+	}
+
+	std::vector<std::set<int>> visits;
+	// Subgraph nodes in the order of the hard orderings.
+	const std::vector<int>& order;
+	const std::vector<drake::VectorX<Variable>>& agent_ph;
+	std::vector<Cell> cells;
+	// Cell ids: every visiting agent's configuration and every object's
+	// state are created first, (sg, agent) and (sg, object) blocks in order;
+	// link cells as the constraints reference them.
+	std::vector<int> config_base;
+	int object_base = 0;
+	// [((sg * agents + agent) * links + link id) * LinkWidth + component].
+	std::vector<int> link_cells;
+	// Per (sg, agent): the FK links with cells.
+	std::map<std::pair<int, int>, std::set<std::string>> links;
+	std::vector<Relation> relations;
+	std::vector<Check> checks;
+
+	int LinkWidth() const { return wd + wd * wd; }
+
+	// The slot of a link cell in link_cells, -1 for an unknown link name.
+	int LinkSlot(int sg, int owner, int component, const std::string& link) const {
+		const auto it = c.t.link_ids.find(link);
+		if (it == c.t.link_ids.end()) return -1;
+		const int n_L = static_cast<int>(c.t.link_ids.size());
+		return ((sg * g.num_agents + owner) * n_L + it->second) * LinkWidth() + component;
+	}
+
+	int Find(Cell::Kind kind, int sg, int owner, int component, const std::string& link = "") const {
+		switch (kind) {
+		case Cell::kConfig: {
+			const int base = config_base[sg * g.num_agents + owner];
+			return base < 0 ? -1 : base + component;
+		}
+		case Cell::kObject:
+			return object_base + sg * c.t.object_width + c.t.object_offset[owner] + component;
+		default: {
+			const int slot = LinkSlot(sg, owner, component, link);
+			return slot < 0 ? -1 : link_cells[slot];
+		}
+		}
+	}
+
+	// An existing configuration or object cell, or a link cell, created on
+	// first use.
+	int CellId(Cell::Kind kind, int sg, int owner, int component, const std::string& link = "") {
+		if (kind != Cell::kLink) {
+			const int id = Find(kind, sg, owner, component);
+			if (id < 0) throw std::logic_error("PropagationOracle: a configuration cell of an agent that doesn't visit");
+			return id;
+		}
+		const int slot = LinkSlot(sg, owner, component, link);
+		if (slot < 0) throw std::logic_error(fmt::format("PropagationOracle: link \"{}\" has no id", link));
+		if (link_cells[slot] >= 0) return link_cells[slot];
+		links[{sg, owner}].insert(link);
+		cells.push_back({kind, sg, owner, component, link});
+		return link_cells[slot] = static_cast<int>(cells.size()) - 1;
+	}
+
+	std::string Name(int id) const {
+		const Cell& cell = cells[id];
+		const int node = c.node_of[cell.sg];
+		switch (cell.kind) {
+		case Cell::kObject:
+			return fmt::format("node {} object {}[{}]", node, cell.owner, cell.component);
+		case Cell::kConfig:
+			return fmt::format("node {} agent {} q[{}]", node, cell.owner, cell.component);
+		default:
+			return cell.component < wd
+				? fmt::format("node {} agent {} {} pos[{}]", node, cell.owner, cell.link, cell.component)
+				: fmt::format("node {} agent {} {} rot[{}]", node, cell.owner, cell.link, cell.component - wd);
+		}
+	}
+
+	///////////////////////////////////////////////////////////////////////
+	//                            Binding                                //
+	///////////////////////////////////////////////////////////////////////
+
+	Resolved Agent(int sg, int j, int k) {
+		if (!visits[sg].contains(j)) return {Resolved::kSkip};
+		return {Resolved::kCell, CellId(Cell::kConfig, sg, j, k)};
+	}
+	Resolved Link(int sg, int j, const std::string& link, int k) {
+		if (!visits[sg].contains(j)) return {Resolved::kSkip};
+		return {Resolved::kCell, CellId(Cell::kLink, sg, j, k, link)};
+	}
+
+	// A slot under this assignment.
+	Resolved Resolve(const Slot& s) {
+		auto role = [&](auto&& at) -> Resolved {
+			const auto it = asg.find(s.owner);
+			if (it == asg.end()) return {Resolved::kUnreadable};
+			Resolved r = at(it->second);
+			r.dep = Pair{s.owner, it->second};
+			return r;
+		};
+		switch (s.kind) {
+		case Slot::kObject:
+			return {Resolved::kCell, CellId(Cell::kObject, s.sg, s.owner, s.component)};
+		case Slot::kAgent:
+			return Agent(s.sg, s.owner, s.component);
+		case Slot::kLink:
+			return Link(s.sg, s.owner, s.link, s.component);
+		case Slot::kRole:
+			return role([&](int j) { return Agent(s.sg, j, s.component); });
+		case Slot::kRoleLink:
+			return role([&](int j) { return Link(s.sg, j, s.link, s.component); });
+		case Slot::kConstant:
+			return {Resolved::kConstant, -1, s.constant};
+		case Slot::kRoleConstant:
+			return role([&](int j) {
+				return Resolved{Resolved::kConstant, -1, c.req.x0(g.agent_col_offset(j) + s.component)};
+			});
+		case Slot::kSkip:
+			return {Resolved::kSkip};
+		default:
+			return {Resolved::kUnreadable};
+		}
+	}
+
+	void AddRelation(const std::vector<std::pair<Variable, int>>& bind, const Eigen::Ref<const Eigen::RowVectorXd>& a,
+			 double b, bool equality, std::set<Pair> deps, const TemplateReading& reading) {
+		std::map<int, double> terms;
+		for (size_t k = 0; k < bind.size(); ++k)
+			if (a(k) != 0.0) terms[bind[k].second] += a(k);
+		Relation rel;
+		for (const auto& [cell, coeff] : terms)
+			if (coeff != 0.0) rel.terms.emplace_back(cell, coeff);
+		rel.constant = b;
+		rel.equality = equality;
+		rel.tolerance = reading.exact ? c.tol : kHoldBand;
+		rel.exact = reading.exact;
+		rel.deps = std::move(deps);
+		rel.where = &reading.where;
+		if (!equality && rel.terms.size() == 1) {
+			Cell& cell = cells[rel.terms[0].first];
+			const double coeff = rel.terms[0].second, bound = -rel.constant / coeff;
+			if (coeff > 0.0) cell.ub = std::min(cell.ub, bound);
+			else cell.lb = std::max(cell.lb, bound);
+		}
+		relations.push_back(std::move(rel));
+	}
+
+	void Bind(const TemplateAtom& t, const TemplateReading& reading) {
+		if (!t.supported) {
+			unresolved.push_back(fmt::format("{}: {}", reading.where, t.atom.to_string()));
+			return;
+		}
+		Substitution constants;
+		std::vector<std::pair<Variable, int>> bind;
+		std::set<Pair> deps;
+		for (const auto& [v, slot] : t.slots) {
+			const Resolved r = Resolve(slot);
+			if (r.kind == Resolved::kSkip) return;
+			if (r.kind == Resolved::kUnreadable) {
+				unresolved.push_back(fmt::format("{}: {}", reading.where, t.atom.to_string()));
+				return;
+			}
+			if (r.dep) deps.insert(*r.dep);
+			if (r.kind == Resolved::kConstant) {
+				if (t.deferred) constants[v] = r.constant;
+				continue;
+			}
+			bind.emplace_back(v, r.cell);
+		}
+		if (!t.deferred) {
+			if (t.affine) AddRelation(bind, t.a, t.b, t.equality, std::move(deps), reading);
+			else checks.push_back({t.e, t.equality, std::move(bind), &reading.where});
+			return;
+		}
+		const Expression ec = constants.empty() ? t.e : t.e.Substitute(constants);
+		drake::VectorX<Variable> vars(bind.size());
+		for (size_t k = 0; k < bind.size(); ++k) vars(k) = bind[k].first;
+		if (!drake::symbolic::IsAffine(drake::Vector1<Expression>(ec), Variables(vars))) {
+			checks.push_back({ec, t.equality, std::move(bind), &reading.where});
+			return;
+		}
+		Eigen::MatrixXd A(1, vars.size());
+		Eigen::VectorXd b(1);
+		drake::symbolic::DecomposeAffineExpressions(drake::Vector1<Expression>(ec), vars, &A, &b);
+		AddRelation(bind, A.row(0), b(0), t.equality, std::move(deps), reading);
+	}
+
+	// The holder's end effector at sg: its "ee" FK link's position cell, or
+	// a free body's leading column (zero beyond them).
+	std::vector<std::pair<int, double>> EECells(int sg, int h, int k) {
+		if (g.robot_symbolic_fk.contains({h, "ee"})) return {{CellId(Cell::kLink, sg, h, k, "ee"), 1.0}};
+		if (k < std::min(EEPositionWidth(&g, h), g.robot_ambient_dim(h))) return {{CellId(Cell::kConfig, sg, h, k), 1.0}};
+		return {};
+	}
+	// ... and at x0.
+	double EEAtX0(int h, int k) {
+		const auto it = g.robot_symbolic_fk.find({h, "ee"});
+		if (it == g.robot_symbolic_fk.end())
+			return k < std::min(EEPositionWidth(&g, h), g.robot_ambient_dim(h)) ? c.req.x0(g.agent_col_offset(h) + k)
+											      : 0.0;
+		Environment env;
+		for (int q = 0; q < agent_ph[h].size(); ++q) env.insert(agent_ph[h](q), c.req.x0(g.agent_col_offset(h) + q));
+		return k < it->second.position.size() ? it->second.position(k).Evaluate(env) : 0.0;
+	}
+
+	void BindHolds() {
+		for (const TemplateHold& th : c.t.holds) {
+			if (!InScope(th.entities)) continue;
+			const HoldDeclaration& hold = *th.hold;
+			const int sg_u = th.sg_u, sg_v = th.sg_v;
+			if (sg_v < 0) continue;
+			if (hold.rigid) {
+				unresolved.push_back(th.where + ": rigid holds aren't read");
+				continue;
+			}
+			int h = -1;
+			std::set<Pair> deps;
+			if (hold.robot_ag) {
+				h = *hold.robot_ag;
+			} else {
+				const auto it = asg.find(*hold.var_id);
+				if (it == asg.end()) continue;
+				h = it->second;
+				deps.insert({*hold.var_id, h});
+			}
+			if (!visits[sg_v].contains(h) || (sg_u >= 0 && !visits[sg_u].contains(h))) continue;
+			if (!g.robot_symbolic_fk.contains({h, "ee"}) && !g.robot_is_free_body(h)) {
+				unresolved.push_back(fmt::format("{}: holder {} has no \"ee\" FK", th.where, h));
+				continue;
+			}
+			for (int o : hold.held_point_ids) {
+				const int w_o = g.object_ambient_dim(o);
+				for (int k = 0; k < wd; ++k) {
+					// obj_v - ee_v - (obj_u - ee_u) = 0.
+					Relation rel;
+					if (k < w_o) rel.terms.emplace_back(CellId(Cell::kObject, sg_v, o, k), 1.0);
+					for (auto [cell, a] : EECells(sg_v, h, k)) rel.terms.emplace_back(cell, -a);
+					if (sg_u >= 0) {
+						if (k < w_o) rel.terms.emplace_back(CellId(Cell::kObject, sg_u, o, k), -1.0);
+						for (auto [cell, a] : EECells(sg_u, h, k)) rel.terms.emplace_back(cell, a);
+					} else {
+						rel.constant = -(k < w_o ? c.req.x0(g.object_col_offset(o) + k) : 0.0) + EEAtX0(h, k);
+					}
+					rel.exact = !hold.robot_ag.has_value();
+					rel.tolerance = rel.exact ? c.tol : kHoldBand;
+					rel.deps = deps;
+					rel.where = &th.where;
+					relations.push_back(std::move(rel));
+				}
+			}
+		}
+	}
+
+	void BindStationarity() {
+		for (const TemplateSpan& span : c.t.spans) {
+			if (!InScope({}, {span.o}, {})) continue;
+			for (int k = 0; k < g.object_ambient_dim(span.o); ++k) {
+				Relation rel;
+				rel.terms.emplace_back(CellId(Cell::kObject, span.sg_b, span.o, k), 1.0);
+				if (span.sg_a >= 0) rel.terms.emplace_back(CellId(Cell::kObject, span.sg_a, span.o, k), -1.0);
+				else rel.constant = -c.req.x0(g.object_col_offset(span.o) + k);
+				rel.tolerance = c.tol;
+				rel.where = &span.where;
+				relations.push_back(std::move(rel));
+			}
+		}
 	}
 };
 
@@ -754,7 +984,7 @@ private:
 			source.Add(values[id]);
 		}
 		Set(cell, -rest / a, source);
-		out.log.push_back(fmt::format("{} = {:.6g} ({})", m.Name(cell), -rest / a, rel.where));
+		out.log.push_back(fmt::format("{} = {:.6g} ({})", m.Name(cell), -rest / a, Where(rel)));
 		return true;
 	}
 
@@ -800,7 +1030,8 @@ private:
 			rel.constant = b(0);
 			rel.equality = check.equality;
 			rel.tolerance = m.c.tol;
-			rel.where = check.where + " (promoted)";
+			rel.where = check.where;
+			rel.promoted = true;
 			promoted_check[i] = 1;
 			promoted.emplace_back(std::move(rel), std::move(from));
 			any = true;
@@ -1375,7 +1606,7 @@ private:
 			}
 			if (known && violated(r, rel.equality, rel.tolerance)) {
 				out.violation += std::abs(r);
-				out.violations.push_back(fmt::format("{}: residual {:.3g}", rel.where, r));
+				out.violations.push_back(fmt::format("{}: residual {:.3g}", Where(rel), r));
 			}
 		}
 		for (size_t id = 0; id < m.cells.size(); ++id) {
@@ -1404,7 +1635,7 @@ private:
 			}
 			if (violated(r, check.equality, std::sqrt(tol))) {
 				out.violation += std::abs(r);
-				out.violations.push_back(fmt::format("{} (nonlinear): residual {:.3g}", check.where, r));
+				out.violations.push_back(fmt::format("{} (nonlinear): residual {:.3g}", *check.where, r));
 			}
 		}
 		// Every visiting agent against the environment and the agents before it.
@@ -1589,9 +1820,11 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 				candidates[k].push_back(j);
 	}
 
-	const Model::Context context{graph,       subgraph,       presolve,      node_of,
-				     rank,        request,        _ik_solvers,   _collision_checker.get(),
-				     _samples,    _tolerance,     _local_agents, _local_solver};
+	const Template constraints(graph, subgraph, request, rank);
+	const Model::Context context{graph,         subgraph,    presolve,      constraints,
+				     node_of,       rank,        request,       _ik_solvers,
+				     _collision_checker.get(), _samples, _tolerance, _local_agents,
+				     _local_solver};
 	InitialGuess guess;
 	guess.nodes = request.nodes;
 	auto worse = [](const Outcome& a, const Outcome& b) {
@@ -1740,7 +1973,7 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 	for (int o = 0; o < graph.num_objects; ++o)
 		for (int k = 0; k < graph.object_ambient_dim(o); ++k)
 			guess.X.col(graph.object_col_offset(o) + k).setConstant(request.x0(graph.object_col_offset(o) + k));
-	for (const VariableCoupling& cp : DetectVariableCouplings(graph, subgraph)) {
+	for (const VariableCoupling& cp : DetectVariableCouplings(graph, subgraph, &presolve)) {
 		if (cp.nodes.empty() && cp.variables.empty()) continue;  // nothing references it: x0
 		std::vector<size_t> rows;
 		for (int var : cp.variables) rows.push_back(row_of_var.at(var));
