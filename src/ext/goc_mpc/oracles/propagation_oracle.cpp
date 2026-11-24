@@ -459,12 +459,21 @@ private:
 // its objects' stationarity; with `by_source`, the template rows `sources`
 // marks, the visits of `variables` and the fixed agents' visits
 // `fixed_visits` (subgraph node, agent).
+//
+// Seeds: cells known before propagating, from another guess's X (`seed_X`,
+// rows in the request's node order): the objects at `seed_objects` (subgraph
+// node, object) and the configurations (and so the FK links) of the fixed
+// agents at `seed_fixed` (subgraph node, agent). They depend on no
+// assignment; inexact when `seed_inexact`.
 struct Scope {
 	const VariableCoupling* coupling = nullptr;
 	bool by_source = false;
 	std::vector<char> sources;
 	std::set<int> variables;
 	std::set<std::pair<int, int>> fixed_visits;
+	std::vector<std::pair<int, int>> seed_objects, seed_fixed;
+	const Eigen::MatrixXd* seed_X = nullptr;
+	bool seed_inexact = false;
 };
 
 // An assignment's relations, bound from the Template; Run propagates them
@@ -525,6 +534,7 @@ public:
 		}
 		BindHolds();
 		BindStationarity();
+		if (scope != nullptr && scope->seed_X != nullptr) Seed(*scope);
 	}
 
 	Outcome Run(const std::vector<int>& idx) const;
@@ -567,6 +577,28 @@ private:
 	std::map<std::pair<int, int>, std::set<std::string>> links;
 	std::vector<Relation> relations;
 	std::vector<Check> checks;
+	// Cells known before propagating (cell, value), and the (sg, agent)
+	// configurations among them, whose links follow by FK.
+	std::vector<std::pair<int, double>> seeds;
+	std::vector<std::pair<int, int>> seeded_blocks;
+	bool seed_inexact = false;
+
+	void Seed(const Scope& sc) {
+		auto row = [&](int sg) {
+			const auto& nodes = c.req.nodes;
+			return static_cast<int>(std::find(nodes.begin(), nodes.end(), c.node_of[sg]) - nodes.begin());
+		};
+		for (const auto& [sg, o] : sc.seed_objects)
+			for (int k = 0; k < g.object_ambient_dim(o); ++k)
+				seeds.emplace_back(Find(Cell::kObject, sg, o, k), (*sc.seed_X)(row(sg), g.object_col_offset(o) + k));
+		for (const auto& [sg, j] : sc.seed_fixed) {
+			if (!visits[sg].contains(j)) continue;
+			for (int k = 0; k < g.robot_ambient_dim(j); ++k)
+				seeds.emplace_back(Find(Cell::kConfig, sg, j, k), (*sc.seed_X)(row(sg), g.agent_col_offset(j) + k));
+			seeded_blocks.emplace_back(sg, j);
+		}
+		seed_inexact = sc.seed_inexact;
+	}
 
 	int LinkWidth() const { return wd + wd * wd; }
 
@@ -837,6 +869,10 @@ public:
 	Runner(const Model& model, const std::vector<int>& idx, bool structural = false)
 		: m(model), idx(idx), structural(structural), values(model.cells.size()),
 		  promoted_check(model.checks.size(), 0) {
+		Source seeded;
+		seeded.inexact = model.seed_inexact;
+		for (const auto& [id, v] : model.seeds) values[id] = {v, true, seeded.inexact, {}, {}};
+		for (const auto& [sg, j] : model.seeded_blocks) FillLinks(sg, j, seeded);
 		if (!structural) return;
 		rels_of.resize(model.cells.size());
 		for (size_t r = 0; r < model.relations.size(); ++r) AddReady(static_cast<int>(r));
@@ -1843,9 +1879,11 @@ struct DependencyCoupling {
 // One structural run of the representative assignment `a0` gives every
 // cell, row and same-node collision check the variables and choices it
 // depends on (D). Variables and choices are joined when one D holds both;
-// a row belongs to the coupling of its D, or to the base when D is empty.
-// A coupling's Models bind its rows and the base's, so every cell it reads
-// is derived as in the structural run.
+// a row belongs to the coupling of its D, or to the base when D is empty,
+// and so do object cells (sg, object) and fixed agents' visits, by the
+// union of their components'. A coupling's Models bind its own rows and
+// the base rows on what it covers; everything else the base covers is
+// seeded from the base's guess, which alone checks the rest of its rows.
 //
 // The structure is the same for every assignment when each variable's
 // candidate agents are alike (IK solver, width, local solve, free body, FK
@@ -1942,6 +1980,20 @@ struct Dependencies {
 						if (may_be(var, slot.owner)) source_d[atom.source].insert(var);
 				}
 		for (const auto& d : source_d) join(d);
+		// The object cells (0, sg, object) and visits (1, sg, agent) each row
+		// is on, and whether the base derives anything inexactly.
+		std::vector<std::set<std::tuple<int, int, int>>> source_units(context.t.n_sources);
+		auto unit = [&](int id) {
+			const Cell& cell = model.cells[id];
+			return std::make_tuple(cell.kind == Cell::kObject ? 0 : 1, cell.sg, cell.owner);
+		};
+		bool base_inexact = false;
+		for (const Relation& rel : model.relations) {
+			for (const auto& [id, a] : rel.terms) source_units[rel.source].insert(unit(id));
+			base_inexact = base_inexact || (!rel.exact && source_d[rel.source].empty());
+		}
+		for (const Check& check : model.checks)
+			for (const auto& [v, id] : check.bind) source_units[check.source].insert(unit(id));
 
 		// Visits and object cells, as wholes; same-node collisions.
 		auto config_d = [&](int sg, int j) {
@@ -1993,15 +2045,31 @@ struct Dependencies {
 
 		std::vector<int> root_of(out.size(), -1);
 		for (const auto& [root, i] : index) root_of[i] = root;
+		auto unit_owner = [&](const std::tuple<int, int, int>& u) {
+			const auto& [kind, sg, id] = u;
+			if (kind == 0) return owner(object_d.at({sg, id}));
+			const auto it = fixed_d.find({sg, id});
+			return it == fixed_d.end() ? -2 : owner(it->second);  // -2: a role's visit
+		};
+		const DependencyCoupling& base = out[0];
 		for (size_t i = 0; i < out.size(); ++i) {
 			Scope& scope = out[i].scope;
 			scope.by_source = true;
 			scope.sources.assign(context.t.n_sources, 0);
-			for (int s = 0; s < context.t.n_sources; ++s)
-				scope.sources[s] = source_owner[s] == -1 || source_owner[s] == root_of[i];
+			const bool is_base = root_of[i] == -1;
+			for (int s = 0; s < context.t.n_sources; ++s) {
+				if (source_owner[s] == root_of[i] && !is_base) scope.sources[s] = 1;
+				else if (source_owner[s] == -1)
+					scope.sources[s] = is_base || std::any_of(source_units[s].begin(), source_units[s].end(),
+										[&](const auto& u) { return unit_owner(u) == root_of[i]; });
+			}
 			scope.variables.insert(out[i].variables.begin(), out[i].variables.end());
 			for (const auto& [at, d] : fixed_d)
 				if (owner(d) == -1 || owner(d) == root_of[i]) scope.fixed_visits.insert(at);
+			if (is_base) continue;
+			scope.seed_objects.assign(base.objects_at.begin(), base.objects_at.end());
+			scope.seed_fixed.assign(base.fixed_at.begin(), base.fixed_at.end());
+			scope.seed_inexact = base_inexact;
 		}
 		std::stable_sort(out.begin() + 1, out.end(), [](const DependencyCoupling& a, const DependencyCoupling& b) {
 			return (a.variables.empty() ? INT_MAX : a.variables.front()) <
@@ -2337,6 +2405,8 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 		// covers; its options' routes keep only those and its variables'.
 		std::optional<std::set<std::pair<int, int>>> fixed_at;
 		std::string label;
+		// The dependency couplings' base: the others are seeded from its guess.
+		bool base = false;
 	};
 	std::vector<Group> groups;
 	std::optional<std::vector<DependencyCoupling>> dependency_couplings;
@@ -2382,6 +2452,7 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 			gr.nodes.assign(at.begin(), at.end());
 			gr.fixed_at = std::move(dc.fixed_at);
 			gr.scope = std::move(dc.scope);
+			gr.base = dc.base;
 			gr.label = dc.base ? std::string("base")
 					   : fmt::format("coupling vars {} objects {} agents {}", gr.variables, gr.objects, gr.agents);
 			groups.push_back(std::move(gr));
@@ -2415,9 +2486,11 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 		}
 	};
 
+	Eigen::MatrixXd base_X;
 	for (Group& gr : groups) {
 		std::vector<size_t> rows;
 		for (int var : gr.variables) rows.push_back(row_of_var.at(var));
+		if (!gr.base && base_X.size() > 0) gr.scope.seed_X = &base_X;
 		Enumeration en = enumerate_assignments(rows, &gr.scope);
 		for (AssignmentGuess& o : en.feasible) cover(gr, o.assignments, &o.routes);
 		if (en.best) cover(gr, en.best_asg, &en.best->routes);
@@ -2442,6 +2515,7 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 			guess.success = false;
 			guess.violations.push_back(label + ": no assignment satisfies the graph's assignment restrictions");
 		}
+		if (gr.base && X != nullptr) base_X = *X;
 		if (X != nullptr) {
 			for (const auto& [o, u] : gr.object_nodes) {
 				const int off = graph.object_col_offset(o), w = graph.object_ambient_dim(o), r = row_of_node.at(u);
