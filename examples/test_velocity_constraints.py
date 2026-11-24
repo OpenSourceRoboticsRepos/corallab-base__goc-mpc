@@ -53,7 +53,8 @@ def test_base_stops():
     vs, spline = solve(build())
     assert max_base_x(spline) > 1.0 + 1e-3, "unconstrained, the base overshoots x = 1"
     vs, spline = solve(build(lambda g, n, v: g.add_constraint(n[1], eq(v[:2], np.zeros(2)))))
-    assert np.allclose(vs[1, :2], 0.0), vs
+    # The timing QP holds a fixed knot velocity to its tolerance (eps_abs 1e-7).
+    assert np.allclose(vs[1, :2], 0.0, atol=1e-6), vs
     assert abs(vs[1, 2]) > 1e-2, "the arm still moves through node 1"
     assert max_base_x(spline) <= 1.0 + 1e-6, "stopped at node 1, the base doesn't overshoot"
     print("test_base_stops: all checks passed.")
