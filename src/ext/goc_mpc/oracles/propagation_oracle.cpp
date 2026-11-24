@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <functional>
 #include <future>
@@ -65,6 +66,8 @@ struct Relation {
 	// promoted check.
 	const std::string* where = nullptr;
 	bool promoted = false;
+	// The template row it was bound from (-1: a promoted check's own).
+	int source = -1;
 };
 
 std::string Where(const Relation& rel) { return rel.promoted ? *rel.where + " (promoted)" : *rel.where; }
@@ -76,6 +79,8 @@ struct Check {
 	bool equality;
 	std::vector<std::pair<Variable, int>> bind;
 	const std::string* where = nullptr;
+	std::set<Pair> deps;
+	int source = -1;
 };
 
 // A value and what it was derived from: assignment pairs, choices (by
@@ -184,6 +189,8 @@ struct TemplateAtom {
 	bool affine = false;
 	Eigen::RowVectorXd a;
 	double b = 0.0;
+	// Its id among the template's rows.
+	int source = -1;
 };
 
 // A formula as read at one place (a node, an edge endpoint, or an edge).
@@ -199,6 +206,9 @@ struct TemplateHold {
 	CouplingEntities entities;
 	std::string where;
 	int sg_u, sg_v;
+	// Row ids: source + i * workspace_dim + k for its i-th held object's
+	// component k.
+	int source;
 };
 
 // An ungated stationarity span: object o keeps its state from sg_a (-1:
@@ -206,6 +216,8 @@ struct TemplateHold {
 struct TemplateSpan {
 	int o, sg_a, sg_b;
 	std::string where;
+	// Row ids: source + k for component k.
+	int source;
 };
 
 // The subgraph's constraints, read once per request: what every Model
@@ -248,6 +260,9 @@ public:
 	std::map<std::string, int> link_ids;
 	std::vector<int> object_offset;
 	int object_width = 0;
+	// The number of rows: atoms, hold rows and stationarity rows, each a
+	// unit a coupling's scope includes or not.
+	int n_sources = 0;
 
 private:
 	const GraphOfConstraints& g;
@@ -327,6 +342,7 @@ private:
 				break;
 			default:
 				t.supported = false;
+				t.source = n_sources++;
 				reading.atoms.push_back(std::move(t));
 				continue;
 			}
@@ -355,6 +371,7 @@ private:
 					t.b = b(0);
 				}
 			}
+			t.source = n_sources++;
 			reading.atoms.push_back(std::move(t));
 		}
 		readings.push_back(std::move(reading));
@@ -381,9 +398,11 @@ private:
 	}
 
 	void ReadHolds() {
-		for (const auto& [hold_id, hold] : sub.get_subgraph_hold_ops())
+		for (const auto& [hold_id, hold] : sub.get_subgraph_hold_ops()) {
 			holds.push_back({&hold, HoldEntities(hold), fmt::format("hold {} on ({}, {})", hold_id, hold.u_node, hold.v_node),
-					 sub.subgraph_id(hold.u_node), sub.subgraph_id(hold.v_node)});
+					 sub.subgraph_id(hold.u_node), sub.subgraph_id(hold.v_node), n_sources});
+			n_sources += static_cast<int>(hold.held_point_ids.size()) * wd;
+		}
 	}
 
 	// AddStationaryObjectConstraints' ungated rows: an object no hold may
@@ -425,7 +444,9 @@ private:
 				if (gated) continue;
 				spans.push_back({o, sg_a, sg_b,
 						 node_a >= 0 ? fmt::format("object {} stationary on ({}, {})", o, node_a, node_b)
-							     : fmt::format("object {} stationary from x0 to {}", o, node_b)});
+							     : fmt::format("object {} stationary from x0 to {}", o, node_b),
+						 n_sources});
+				n_sources += g.object_ambient_dim(o);
 			}
 		};
 		for (auto edge : sub.structure.edges()) span(edge.u, edge.e->to);
@@ -433,10 +454,21 @@ private:
 	}
 };
 
+// What a Model binds of the Template: with `coupling`, the visits of its
+// variables and fixed agents, the relations covering only its entities and
+// its objects' stationarity; with `by_source`, the template rows `sources`
+// marks, the visits of `variables` and the fixed agents' visits
+// `fixed_visits` (subgraph node, agent).
+struct Scope {
+	const VariableCoupling* coupling = nullptr;
+	bool by_source = false;
+	std::vector<char> sources;
+	std::set<int> variables;
+	std::set<std::pair<int, int>> fixed_visits;
+};
+
 // An assignment's relations, bound from the Template; Run propagates them
-// for one setting of the choices. With a `scope`, only that coupling's: its
-// variables' and fixed agents' visits, the relations covering only its
-// entities, and its objects' stationarity.
+// for one setting of the choices. With a `scope`, only what it includes.
 class Model {
 public:
 	struct Context {
@@ -455,15 +487,15 @@ public:
 		LocalNLPSolver local_solver;
 	};
 
-	Model(const Context& context, const std::map<int, int>& assignment, const VariableCoupling* scope = nullptr)
+	Model(const Context& context, const std::map<int, int>& assignment, const Scope* scope = nullptr)
 		: c(context), g(context.g), sub(context.sub), asg(assignment), scope(scope), wd(context.g.workspace_dim),
 		  n_V(context.sub.num_nodes()), order(context.t.order), agent_ph(context.t.agent_ph) {
 		visits.resize(n_V);
 		for (int sg = 0; sg < n_V; ++sg) {
 			for (int j : c.pre.required_at[sg])
-				if (InScope({}, {}, {j})) visits[sg].insert(j);
+				if (by_source() ? scope->fixed_visits.contains({sg, j}) : InScope({}, {}, {j})) visits[sg].insert(j);
 			for (int var : c.pre.roles_at[sg]) {
-				if (!InScope({var}, {}, {})) continue;
+				if (by_source() ? !scope->variables.contains(var) : !InScope({var}, {}, {})) continue;
 				const auto it = asg.find(var);
 				if (it != asg.end()) visits[sg].insert(it->second);
 			}
@@ -488,7 +520,8 @@ public:
 				}
 		for (const TemplateReading& reading : c.t.readings) {
 			if (!InScope(reading.entities)) continue;
-			for (const TemplateAtom& atom : reading.atoms) Bind(atom, reading);
+			for (const TemplateAtom& atom : reading.atoms)
+				if (Has(atom.source)) Bind(atom, reading);
 		}
 		BindHolds();
 		BindStationarity();
@@ -500,14 +533,20 @@ public:
 
 private:
 	friend class Runner;
+	friend struct Dependencies;
 	const Context& c;
 	const GraphOfConstraints& g;
 	const SubgraphOfConstraints& sub;
 	const std::map<int, int> asg;
-	const VariableCoupling* scope;
+	const Scope* scope;
 	const int wd, n_V;
 
-	bool InScope(const CouplingEntities& e) const { return scope == nullptr || scope->covers(e); }
+	bool by_source() const { return scope != nullptr && scope->by_source; }
+	// Whether the scope includes template row `source`.
+	bool Has(int source) const { return !by_source() || scope->sources[source]; }
+	bool InScope(const CouplingEntities& e) const {
+		return scope == nullptr || scope->coupling == nullptr || scope->coupling->covers(e);
+	}
 	bool InScope(std::set<int> vars, std::set<int> objects, std::set<int> agents) const {
 		return InScope(CouplingEntities{std::move(vars), std::move(objects), std::move(agents)});
 	}
@@ -632,7 +671,7 @@ private:
 	}
 
 	void AddRelation(const std::vector<std::pair<Variable, int>>& bind, const Eigen::Ref<const Eigen::RowVectorXd>& a,
-			 double b, bool equality, std::set<Pair> deps, const TemplateReading& reading) {
+			 double b, bool equality, std::set<Pair> deps, const TemplateReading& reading, int source) {
 		std::map<int, double> terms;
 		for (size_t k = 0; k < bind.size(); ++k)
 			if (a(k) != 0.0) terms[bind[k].second] += a(k);
@@ -645,6 +684,7 @@ private:
 		rel.exact = reading.exact;
 		rel.deps = std::move(deps);
 		rel.where = &reading.where;
+		rel.source = source;
 		if (!equality && rel.terms.size() == 1) {
 			Cell& cell = cells[rel.terms[0].first];
 			const double coeff = rel.terms[0].second, bound = -rel.constant / coeff;
@@ -677,21 +717,21 @@ private:
 			bind.emplace_back(v, r.cell);
 		}
 		if (!t.deferred) {
-			if (t.affine) AddRelation(bind, t.a, t.b, t.equality, std::move(deps), reading);
-			else checks.push_back({t.e, t.equality, std::move(bind), &reading.where});
+			if (t.affine) AddRelation(bind, t.a, t.b, t.equality, std::move(deps), reading, t.source);
+			else checks.push_back({t.e, t.equality, std::move(bind), &reading.where, std::move(deps), t.source});
 			return;
 		}
 		const Expression ec = constants.empty() ? t.e : t.e.Substitute(constants);
 		drake::VectorX<Variable> vars(bind.size());
 		for (size_t k = 0; k < bind.size(); ++k) vars(k) = bind[k].first;
 		if (!drake::symbolic::IsAffine(drake::Vector1<Expression>(ec), Variables(vars))) {
-			checks.push_back({ec, t.equality, std::move(bind), &reading.where});
+			checks.push_back({ec, t.equality, std::move(bind), &reading.where, std::move(deps), t.source});
 			return;
 		}
 		Eigen::MatrixXd A(1, vars.size());
 		Eigen::VectorXd b(1);
 		drake::symbolic::DecomposeAffineExpressions(drake::Vector1<Expression>(ec), vars, &A, &b);
-		AddRelation(bind, A.row(0), b(0), t.equality, std::move(deps), reading);
+		AddRelation(bind, A.row(0), b(0), t.equality, std::move(deps), reading, t.source);
 	}
 
 	// The holder's end effector at sg: its "ee" FK link's position cell, or
@@ -714,7 +754,9 @@ private:
 
 	void BindHolds() {
 		for (const TemplateHold& th : c.t.holds) {
-			if (!InScope(th.entities)) continue;
+			bool any = false;
+			for (size_t r = 0; r < th.hold->held_point_ids.size() * wd; ++r) any = any || Has(th.source + static_cast<int>(r));
+			if (!InScope(th.entities) || !any) continue;
 			const HoldDeclaration& hold = *th.hold;
 			const int sg_u = th.sg_u, sg_v = th.sg_v;
 			if (sg_v < 0) continue;
@@ -737,11 +779,15 @@ private:
 				unresolved.push_back(fmt::format("{}: holder {} has no \"ee\" FK", th.where, h));
 				continue;
 			}
-			for (int o : hold.held_point_ids) {
+			for (size_t i = 0; i < hold.held_point_ids.size(); ++i) {
+				const int o = hold.held_point_ids[i];
 				const int w_o = g.object_ambient_dim(o);
 				for (int k = 0; k < wd; ++k) {
+					const int source = th.source + static_cast<int>(i) * wd + k;
+					if (!Has(source)) continue;
 					// obj_v - ee_v - (obj_u - ee_u) = 0.
 					Relation rel;
+					rel.source = source;
 					if (k < w_o) rel.terms.emplace_back(CellId(Cell::kObject, sg_v, o, k), 1.0);
 					for (auto [cell, a] : EECells(sg_v, h, k)) rel.terms.emplace_back(cell, -a);
 					if (sg_u >= 0) {
@@ -764,7 +810,9 @@ private:
 		for (const TemplateSpan& span : c.t.spans) {
 			if (!InScope({}, {span.o}, {})) continue;
 			for (int k = 0; k < g.object_ambient_dim(span.o); ++k) {
+				if (!Has(span.source + k)) continue;
 				Relation rel;
+				rel.source = span.source + k;
 				rel.terms.emplace_back(CellId(Cell::kObject, span.sg_b, span.o, k), 1.0);
 				if (span.sg_a >= 0) rel.terms.emplace_back(CellId(Cell::kObject, span.sg_a, span.o, k), -1.0);
 				else rel.constant = -c.req.x0(g.object_col_offset(span.o) + k);
@@ -777,10 +825,29 @@ private:
 };
 
 // One propagation of a Model for one setting of its choices.
+//
+// Structural: what each cell's value would be derived from, without solving
+// anything. IK and local solves always succeed (with the agent's reference
+// as their one solution), every role's derivations depend on its variable,
+// and an equality's unknown is set from the ready equality whose inputs
+// depend on the fewest variables and choices, so a cell a constant fixes
+// isn't tied to a variable that also reaches it.
 class Runner {
 public:
-	Runner(const Model& model, const std::vector<int>& idx)
-		: m(model), idx(idx), values(model.cells.size()), promoted_check(model.checks.size(), 0) {}
+	Runner(const Model& model, const std::vector<int>& idx, bool structural = false)
+		: m(model), idx(idx), structural(structural), values(model.cells.size()),
+		  promoted_check(model.checks.size(), 0) {
+		if (!structural) return;
+		rels_of.resize(model.cells.size());
+		for (size_t r = 0; r < model.relations.size(); ++r) AddReady(static_cast<int>(r));
+	}
+
+	// Structural: every cell's value, with what it depends on.
+	std::vector<Value> Structure() {
+		Propagate();
+		FillRest();
+		return std::move(values);
+	}
 
 	Outcome Run() {
 		Propagate();
@@ -810,8 +877,16 @@ public:
 private:
 	const Model& m;
 	const std::vector<int>& idx;
+	const bool structural;
 	std::vector<Value> values;
 	Outcome out;
+
+	// Structural: per cell, the relations (m.relations, then promoted) on it;
+	// per relation, its unknown cells; the equalities with one unknown, by
+	// (variables, choices) its inputs depend on.
+	std::vector<std::vector<int>> rels_of;
+	std::vector<int> unknown_count;
+	std::set<std::tuple<int, int, int>> ready;
 
 	// A derivation: what a set of known cells was derived from.
 	struct Source {
@@ -832,6 +907,67 @@ private:
 
 	void Set(int id, double v, const Source& source) {
 		values[id] = {v, true, source.inexact, source.deps, source.choices};
+		if (!structural) return;
+		for (int r : rels_of[id])
+			if (--unknown_count[r] == 1) Ready(r);
+	}
+
+	const Relation& Rel(int r) const {
+		const int n = static_cast<int>(m.relations.size());
+		return r < n ? m.relations[r] : promoted[r - n].first;
+	}
+	const Source* From(int r) const {
+		const int n = static_cast<int>(m.relations.size());
+		return r < n ? nullptr : &promoted[r - n].second;
+	}
+
+	// Structural: registers relation r on its unknown cells.
+	void AddReady(int r) {
+		const Relation& rel = Rel(r);
+		if (static_cast<int>(unknown_count.size()) <= r) unknown_count.resize(r + 1, 0);
+		std::set<int> cells;
+		for (const auto& [id, a] : rel.terms)
+			if (cells.insert(id).second) rels_of[id].push_back(r);
+		int n = 0;
+		for (int id : cells) n += !values[id].known;
+		unknown_count[r] = n;
+		if (n == 1) Ready(r);
+	}
+
+	// Structural: queues equality r, one unknown left, by what its inputs
+	// depend on.
+	void Ready(int r) {
+		const Relation& rel = Rel(r);
+		if (!rel.equality) return;
+		Source source;
+		if (const Source* from = From(r)) source = *from;
+		Merge(&source.deps, rel.deps);
+		for (const auto& [id, a] : rel.terms)
+			if (values[id].known) source.Add(values[id]);
+		std::set<int> vars;
+		for (const auto& [var, j] : source.deps) vars.insert(var);
+		ready.insert({static_cast<int>(vars.size()), static_cast<int>(source.choices.size()), r});
+	}
+
+	// Structural step 1: the ready equalities, fewest dependencies first.
+	bool SolveReady() {
+		bool any = false;
+		while (!ready.empty()) {
+			const int r = std::get<2>(*ready.begin());
+			ready.erase(ready.begin());
+			if (unknown_count[r] != 1) continue;
+			any = SolveEquality(Rel(r), From(r)) || any;
+		}
+		return any;
+	}
+
+	// Structural: the variable whose agent j is at sg, as a dependency.
+	void AddRole(int sg, int j, Source* source) const {
+		if (!structural) return;
+		for (int var : m.c.pre.roles_at[sg]) {
+			const auto it = m.asg.find(var);
+			if (it != m.asg.end() && it->second == j) source->deps.insert({var, j});
+		}
 	}
 
 	void Fail(const Source& source, bool inexact, std::string what) {
@@ -957,6 +1093,7 @@ private:
 
 	// Step 1 to a fixed point; whether anything was set.
 	bool SolveEqualities() {
+		if (structural) return SolveReady();
 		bool any = false;
 		for (bool changed = true; changed;) {
 			changed = false;
@@ -984,7 +1121,7 @@ private:
 			source.Add(values[id]);
 		}
 		Set(cell, -rest / a, source);
-		out.log.push_back(fmt::format("{} = {:.6g} ({})", m.Name(cell), -rest / a, Where(rel)));
+		if (!structural) out.log.push_back(fmt::format("{} = {:.6g} ({})", m.Name(cell), -rest / a, Where(rel)));
 		return true;
 	}
 
@@ -1032,8 +1169,10 @@ private:
 			rel.tolerance = m.c.tol;
 			rel.where = check.where;
 			rel.promoted = true;
+			if (structural) Merge(&rel.deps, check.deps);
 			promoted_check[i] = 1;
 			promoted.emplace_back(std::move(rel), std::move(from));
+			if (structural) AddReady(static_cast<int>(m.relations.size() + promoted.size()) - 1);
 			any = true;
 		}
 		return any;
@@ -1100,6 +1239,15 @@ private:
 		}
 		Source source;
 		for (int id : ids) source.Add(values[id]);
+		if (structural) {
+			Scene(sg, j, &source);
+			AddRole(sg, j, &source);
+			int choice = -1;
+			Choose(1, true, &choice);
+			source.choices.insert(choice);
+			SetBlock(sg, j, X0Reference(sg, j), source);
+			return 1;
+		}
 		const bool orthonormal = (R.transpose() * R - Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff() < 1e-6;
 		const std::vector<Eigen::VectorXd> q = orthonormal ? solver.Solve(request) : std::vector<Eigen::VectorXd>{};
 		const std::string at = fmt::format("node {} agent {}: {} at p = [{:.4g}, {:.4g}, {:.4g}]", node, j, link, p(0),
@@ -1314,6 +1462,21 @@ private:
 		}
 		add_seed(Reference(sg, j));
 		add_seed(X0Reference(sg, j));
+		if (structural) {
+			Scene(sg, j, &source);
+			AddRole(sg, j, &source);
+			int choice = -1;
+			Choose(1, false, &choice);
+			source.choices.insert(choice);
+			const Eigen::VectorXd& sol = seeds.front();
+			for (int k = 0; k < d; ++k) Set(m.Find(Cell::kConfig, sg, j, k), sol(k), source);
+			for (size_t i = 0; i < extra_ids.size(); ++i) Set(extra_ids[i], sol(d + i), source);
+			Environment env;
+			for (int k = 0; k < d; ++k) env.insert(q(k), sol(k));
+			for (const auto& [id, e] : block)
+				if (m.cells[id].kind == Cell::kLink) Set(id, e.Evaluate(env), source);
+			return 1;
+		}
 
 		// The LocalNLP: affine rows exactly, the rest through a tape.
 		const Variables yset(y);
@@ -1559,6 +1722,7 @@ private:
 		Choose(1, false, &choice);
 		Source source;
 		source.choices = {choice};
+		AddRole(sg, j, &source);
 		SetBlock(sg, j, q, source);
 		out.log.push_back(fmt::format("choice {} (reference): node {} agent {}: q = [{:.4f}] (its links are "
 					      "constrained but no full pose is known)",
@@ -1588,8 +1752,10 @@ private:
 		}
 		for (int sg = 0; sg < m.n_V; ++sg) {
 			for (int j : m.visits[sg]) {
-				if (!BlockKnown(sg, j)) SetBlock(sg, j, Reference(sg, j), {});
-				else FillLinks(sg, j, {});
+				Source source;
+				AddRole(sg, j, &source);
+				if (!BlockKnown(sg, j)) SetBlock(sg, j, Reference(sg, j), source);
+				else FillLinks(sg, j, source);
 			}
 		}
 	}
@@ -1657,6 +1823,193 @@ private:
 };
 
 Outcome Model::Run(const std::vector<int>& idx) const { return Runner(*this, idx).Run(); }
+
+// A coupling from the dependency structure: the variables whose agents have
+// to be chosen together, what its Models bind (its rows, the shared base's,
+// and the visits they read), and what its options cover. With no variables:
+// the shared base (rows depending on nothing), or choices nothing assignable
+// reads.
+struct DependencyCoupling {
+	std::vector<int> variables;
+	Scope scope;
+	// Covered object cells (sg, object) and fixed agents' visits (sg, agent);
+	// its variables' visits are covered too.
+	std::set<std::pair<int, int>> objects_at, fixed_at;
+	bool base = false;
+};
+
+// Couplings from what each value depends on.
+//
+// One structural run of the representative assignment `a0` gives every
+// cell, row and same-node collision check the variables and choices it
+// depends on (D). Variables and choices are joined when one D holds both;
+// a row belongs to the coupling of its D, or to the base when D is empty.
+// A coupling's Models bind its rows and the base's, so every cell it reads
+// is derived as in the structural run.
+//
+// The structure is the same for every assignment when each variable's
+// candidate agents are alike (IK solver, width, local solve, free body, FK
+// links) and no variable can be an agent that visits the node anyway;
+// otherwise there are no dependency couplings (nullopt, `why` says which).
+struct Dependencies {
+	static std::optional<std::vector<DependencyCoupling>> Couplings(const Model::Context& context,
+									const std::vector<int>& vars,
+									const std::vector<std::vector<int>>& candidates,
+									const std::map<int, int>& a0, std::string* why) {
+		const GraphOfConstraints& g = context.g;
+		const RoutingPresolve& pre = context.pre;
+		const int n_V = context.sub.num_nodes();
+		auto kind = [&](int j) {
+			std::set<std::string> links;
+			for (const auto& [key, fk] : g.robot_symbolic_fk)
+				if (key.first == j) links.insert(key.second);
+			return std::make_tuple(context.ik.contains(j), g.robot_ambient_dim(j), context.local_agents.contains(j),
+					       g.robot_is_free_body(j), links);
+		};
+		std::map<int, const std::vector<int>*> candidates_of;
+		for (size_t k = 0; k < vars.size(); ++k) {
+			candidates_of[vars[k]] = &candidates[k];
+			for (int j : candidates[k])
+				if (kind(j) != kind(candidates[k].front())) {
+					*why = fmt::format("variable {}'s candidate agents {} and {} differ", vars[k],
+							   candidates[k].front(), j);
+					return std::nullopt;
+				}
+		}
+		auto may_be = [&](int var, int j) {
+			const auto* c = candidates_of.at(var);
+			return std::find(c->begin(), c->end(), j) != c->end();
+		};
+		for (int sg = 0; sg < n_V; ++sg)
+			for (int var : pre.roles_at[sg])
+				for (int j : pre.required_at[sg])
+					if (may_be(var, j)) {
+						*why = fmt::format("variable {} may be agent {}, which visits node {} anyway", var, j,
+								   context.node_of[sg]);
+						return std::nullopt;
+					}
+
+		const Model model(context, a0);
+		const std::vector<int> no_choices;
+		const std::vector<Value> values = Runner(model, no_choices, true).Structure();
+
+		// Entities: variable v, choice c as V + c.
+		const int V = g.num_variables;
+		int n_choices = 0;
+		for (const Value& v : values)
+			if (!v.choices.empty()) n_choices = std::max(n_choices, *v.choices.rbegin() + 1);
+		std::vector<int> parent(V + n_choices);
+		std::iota(parent.begin(), parent.end(), 0);
+		auto find = [&](int e) {
+			while (parent[e] != e) e = parent[e] = parent[parent[e]];
+			return e;
+		};
+		auto join = [&](const std::set<int>& d) {
+			for (int e : d) {
+				const int a = find(*d.begin()), b = find(e);
+				if (a != b) parent[std::max(a, b)] = std::min(a, b);
+			}
+		};
+		std::vector<std::set<int>> cell_d(values.size());
+		for (size_t id = 0; id < values.size(); ++id) {
+			for (const auto& [var, j] : values[id].deps) cell_d[id].insert(var);
+			for (int ch : values[id].choices) cell_d[id].insert(V + ch);
+			join(cell_d[id]);
+		}
+		auto add_vars = [](std::set<int>* d, const std::set<Pair>& deps) {
+			for (const auto& [var, j] : deps) d->insert(var);
+		};
+
+		// Each row's D: its cells', its own, and, for a fixed agent's
+		// placeholder at a node it visits only through a variable, every
+		// variable there that may be it.
+		std::vector<std::set<int>> source_d(context.t.n_sources);
+		for (const Relation& rel : model.relations) {
+			for (const auto& [id, a] : rel.terms) Merge(&source_d[rel.source], cell_d[id]);
+			add_vars(&source_d[rel.source], rel.deps);
+		}
+		for (const Check& check : model.checks) {
+			for (const auto& [v, id] : check.bind) Merge(&source_d[check.source], cell_d[id]);
+			add_vars(&source_d[check.source], check.deps);
+		}
+		for (const TemplateReading& reading : context.t.readings)
+			for (const TemplateAtom& atom : reading.atoms)
+				for (const auto& [v, slot] : atom.slots) {
+					if ((slot.kind != Slot::kAgent && slot.kind != Slot::kLink) || slot.sg < 0 ||
+					    pre.required_at[slot.sg].contains(slot.owner))
+						continue;
+					for (int var : pre.roles_at[slot.sg])
+						if (may_be(var, slot.owner)) source_d[atom.source].insert(var);
+				}
+		for (const auto& d : source_d) join(d);
+
+		// Visits and object cells, as wholes; same-node collisions.
+		auto config_d = [&](int sg, int j) {
+			std::set<int> d;
+			for (int k = 0; k < g.robot_ambient_dim(j); ++k) Merge(&d, cell_d[model.Find(Cell::kConfig, sg, j, k)]);
+			return d;
+		};
+		std::map<std::pair<int, int>, std::set<int>> fixed_d, object_d;
+		for (int sg = 0; sg < n_V; ++sg) {
+			for (int j : pre.required_at[sg]) join(fixed_d[{sg, j}] = config_d(sg, j));
+			for (int o = 0; o < g.num_objects; ++o) {
+				std::set<int>& d = object_d[{sg, o}];
+				for (int k = 0; k < g.object_ambient_dim(o); ++k)
+					Merge(&d, cell_d[model.Find(Cell::kObject, sg, o, k)]);
+				join(d);
+			}
+			if (context.checker == nullptr) continue;
+			std::set<int> at;
+			for (int j : model.visits[sg]) Merge(&at, config_d(sg, j));
+			for (int var : pre.roles_at[sg]) at.insert(var);
+			join(at);
+		}
+
+		// Group by root: the base (-1) first, then by smallest variable.
+		auto owner = [&](const std::set<int>& d) { return d.empty() ? -1 : find(*d.begin()); };
+		std::map<int, std::vector<int>> vars_of;
+		for (int var : vars) vars_of[find(var)].push_back(var);
+		for (auto& [root, vs] : vars_of) std::sort(vs.begin(), vs.end());
+		std::map<int, int> index;  // root -> coupling
+		std::vector<DependencyCoupling> out(1);
+		out[0].base = true;
+		index[-1] = 0;
+		auto coupling = [&](int root) -> DependencyCoupling& {
+			auto it = index.find(root);
+			if (it == index.end()) {
+				it = index.emplace(root, static_cast<int>(out.size())).first;
+				out.emplace_back();
+				if (const auto v = vars_of.find(root); v != vars_of.end()) out.back().variables = v->second;
+			}
+			return out[it->second];
+		};
+		for (const auto& [root, vs] : vars_of) coupling(root);
+		std::vector<int> source_owner(context.t.n_sources);
+		for (int s = 0; s < context.t.n_sources; ++s) source_owner[s] = owner(source_d[s]);
+		for (int s = 0; s < context.t.n_sources; ++s)
+			if (source_owner[s] >= 0) coupling(source_owner[s]);
+		for (const auto& [at, d] : fixed_d) coupling(owner(d)).fixed_at.insert(at);
+		for (const auto& [at, d] : object_d) coupling(owner(d)).objects_at.insert(at);
+
+		std::vector<int> root_of(out.size(), -1);
+		for (const auto& [root, i] : index) root_of[i] = root;
+		for (size_t i = 0; i < out.size(); ++i) {
+			Scope& scope = out[i].scope;
+			scope.by_source = true;
+			scope.sources.assign(context.t.n_sources, 0);
+			for (int s = 0; s < context.t.n_sources; ++s)
+				scope.sources[s] = source_owner[s] == -1 || source_owner[s] == root_of[i];
+			scope.variables.insert(out[i].variables.begin(), out[i].variables.end());
+			for (const auto& [at, d] : fixed_d)
+				if (owner(d) == -1 || owner(d) == root_of[i]) scope.fixed_visits.insert(at);
+		}
+		std::stable_sort(out.begin() + 1, out.end(), [](const DependencyCoupling& a, const DependencyCoupling& b) {
+			return (a.variables.empty() ? INT_MAX : a.variables.front()) <
+			       (b.variables.empty() ? INT_MAX : b.variables.front());
+		});
+		return out;
+	}
+};
 
 struct Search {
 	Outcome outcome;
@@ -1746,11 +2099,11 @@ Search Backjump(const Model& model, int propagations, int threads) {
 PropagationOracle::PropagationOracle(std::map<int, std::shared_ptr<IkSolver>> ik_solvers,
 				     std::shared_ptr<CollisionChecker> collision_checker, int max_assignments, int samples,
 				     int propagations, int threads, double tolerance, std::set<int> local_agents,
-				     LocalNLPSolver local_solver, bool per_coupling)
+				     LocalNLPSolver local_solver, bool per_coupling, bool dependency_couplings)
 	: _ik_solvers(std::move(ik_solvers)), _collision_checker(std::move(collision_checker)),
 	  _max_assignments(max_assignments), _samples(samples), _propagations(propagations), _threads(threads),
 	  _tolerance(tolerance), _local_agents(std::move(local_agents)), _local_solver(local_solver),
-	  _per_coupling(per_coupling) {
+	  _per_coupling(per_coupling), _dependency_couplings(dependency_couplings) {
 	for (const auto& [agent, solver] : _ik_solvers)
 		if (!solver) throw std::invalid_argument(fmt::format("PropagationOracle: agent {}'s IK solver is None", agent));
 	if (max_assignments < 1 || samples < 1 || propagations < 1 || threads < 1)
@@ -1883,7 +2236,7 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 		std::map<int, int> best_asg;
 		int tried = 0;
 	};
-	auto enumerate_assignments = [&](const std::vector<size_t>& rows, const VariableCoupling* scope) {
+	auto enumerate_assignments = [&](const std::vector<size_t>& rows, const Scope* scope) {
 		Enumeration en;
 		auto excluded = [&](const std::map<int, int>& asg) {
 			for (const auto& ng : en.nogoods) {
@@ -1973,12 +2326,102 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 	for (int o = 0; o < graph.num_objects; ++o)
 		for (int k = 0; k < graph.object_ambient_dim(o); ++k)
 			guess.X.col(graph.object_col_offset(o) + k).setConstant(request.x0(graph.object_col_offset(o) + k));
-	for (const VariableCoupling& cp : DetectVariableCouplings(graph, subgraph, &presolve)) {
-		if (cp.nodes.empty() && cp.variables.empty()) continue;  // nothing references it: x0
+	// The couplings: from what each value depends on (dependency_couplings),
+	// else from the entities each relation references. Each group's options
+	// cover its object cells (object, node) and its agents' visits.
+	struct Group {
+		std::vector<int> variables, objects, agents, nodes;
+		Scope scope;
+		std::vector<std::pair<int, int>> object_nodes;
+		// Dependency couplings: the fixed agents' visits (sg, agent) it
+		// covers; its options' routes keep only those and its variables'.
+		std::optional<std::set<std::pair<int, int>>> fixed_at;
+		std::string label;
+	};
+	std::vector<Group> groups;
+	std::optional<std::vector<DependencyCoupling>> dependency_couplings;
+	if (_dependency_couplings) {
+		std::optional<std::map<int, int>> a0;
+		std::map<int, int> asg;
+		std::function<bool(size_t)> first = [&](size_t k) {
+			if (k == vars.size()) return a0 = asg, true;
+			for (int j : candidates[k]) {
+				asg[vars[k]] = j;
+				if (consistent(asg) && first(k + 1)) return true;
+				asg.erase(vars[k]);
+			}
+			return false;
+		};
+		first(0);
+		std::string why = "no assignment satisfies the graph's assignment restrictions";
+		if (a0) dependency_couplings = Dependencies::Couplings(context, vars, candidates, *a0, &why);
+		if (!dependency_couplings) guess.log.push_back("couplings by the entities relations reference: " + why);
+	}
+	const std::vector<VariableCoupling> entity_couplings =
+		dependency_couplings ? std::vector<VariableCoupling>{} : DetectVariableCouplings(graph, subgraph, &presolve);
+	if (dependency_couplings) {
+		for (DependencyCoupling& dc : *dependency_couplings) {
+			Group gr;
+			gr.variables = dc.variables;
+			std::set<int> objects, agents, at;
+			for (const auto& [sg, o] : dc.objects_at) {
+				objects.insert(o);
+				at.insert(node_of[sg]);
+				gr.object_nodes.emplace_back(o, node_of[sg]);
+			}
+			for (const auto& [sg, j] : dc.fixed_at) {
+				agents.insert(j);
+				at.insert(node_of[sg]);
+			}
+			for (int sg = 0; sg < n_V; ++sg)
+				for (int var : presolve.roles_at[sg])
+					if (dc.scope.variables.contains(var)) at.insert(node_of[sg]);
+			if (gr.variables.empty() && gr.object_nodes.empty() && dc.fixed_at.empty()) continue;
+			gr.objects.assign(objects.begin(), objects.end());
+			gr.agents.assign(agents.begin(), agents.end());
+			gr.nodes.assign(at.begin(), at.end());
+			gr.fixed_at = std::move(dc.fixed_at);
+			gr.scope = std::move(dc.scope);
+			gr.label = dc.base ? std::string("base")
+					   : fmt::format("coupling vars {} objects {} agents {}", gr.variables, gr.objects, gr.agents);
+			groups.push_back(std::move(gr));
+		}
+	} else {
+		for (const VariableCoupling& cp : entity_couplings) {
+			if (cp.nodes.empty() && cp.variables.empty()) continue;  // nothing references it: x0
+			Group gr{cp.variables, cp.objects, cp.agents, cp.nodes};
+			gr.scope.coupling = &cp;
+			for (int o : cp.objects)
+				for (int u : nodes) gr.object_nodes.emplace_back(o, u);
+			gr.label = fmt::format("coupling vars {} objects {} agents {}", cp.variables, cp.objects, cp.agents);
+			groups.push_back(std::move(gr));
+		}
+	}
+	// A dependency coupling's routes: only the visits it covers.
+	auto cover = [&](const Group& gr, const std::map<int, int>& asg, std::vector<std::vector<int>>* routes) {
+		if (!gr.fixed_at) return;
+		for (int j = 0; j < graph.num_agents; ++j) {
+			std::vector<int> kept;
+			for (int u : (*routes)[j]) {
+				const int sg = subgraph.subgraph_id(u);
+				bool covered = gr.fixed_at->contains({sg, j});
+				for (int var : presolve.roles_at[sg]) {
+					const auto it = asg.find(var);
+					covered = covered || (gr.scope.variables.contains(var) && it != asg.end() && it->second == j);
+				}
+				if (covered) kept.push_back(u);
+			}
+			(*routes)[j] = std::move(kept);
+		}
+	};
+
+	for (Group& gr : groups) {
 		std::vector<size_t> rows;
-		for (int var : cp.variables) rows.push_back(row_of_var.at(var));
-		Enumeration en = enumerate_assignments(rows, &cp);
-		const std::string label = fmt::format("coupling vars {} objects {} agents {}", cp.variables, cp.objects, cp.agents);
+		for (int var : gr.variables) rows.push_back(row_of_var.at(var));
+		Enumeration en = enumerate_assignments(rows, &gr.scope);
+		for (AssignmentGuess& o : en.feasible) cover(gr, o.assignments, &o.routes);
+		if (en.best) cover(gr, en.best_asg, &en.best->routes);
+		const std::string& label = gr.label;
 		guess.assignments_tried += en.tried;
 		guess.infeasible_assignments.insert(guess.infeasible_assignments.end(), en.nogoods.begin(), en.nogoods.end());
 		guess.log.push_back(fmt::format("{}: {} assignment(s) tried, {} feasible", label, en.tried, en.feasible.size()));
@@ -2000,9 +2443,9 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 			guess.violations.push_back(label + ": no assignment satisfies the graph's assignment restrictions");
 		}
 		if (X != nullptr) {
-			for (int o : cp.objects) {
-				const int off = graph.object_col_offset(o), w = graph.object_ambient_dim(o);
-				guess.X.middleCols(off, w) = X->middleCols(off, w);
+			for (const auto& [o, u] : gr.object_nodes) {
+				const int off = graph.object_col_offset(o), w = graph.object_ambient_dim(o), r = row_of_node.at(u);
+				guess.X.row(r).segment(off, w) = X->row(r).segment(off, w);
 			}
 			for (int j = 0; j < graph.num_agents; ++j) {
 				const int off = graph.agent_col_offset(j), w = graph.robot_ambient_dim(j);
@@ -2013,8 +2456,16 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 			}
 			guess.assignments.insert(asg->begin(), asg->end());
 		}
-		guess.couplings.push_back({cp.variables, cp.objects, cp.agents, cp.nodes, std::move(en.feasible),
-					   std::move(en.nogoods), en.tried});
+		CouplingOptions options;
+		options.variables = gr.variables;
+		options.objects = gr.objects;
+		options.agents = gr.agents;
+		options.nodes = gr.nodes;
+		options.object_nodes = std::move(gr.object_nodes);
+		options.feasible = std::move(en.feasible);
+		options.infeasible_assignments = std::move(en.nogoods);
+		options.assignments_tried = en.tried;
+		guess.couplings.push_back(std::move(options));
 	}
 	for (auto& route : guess.routes)
 		std::sort(route.begin(), route.end(), [&](int a, int b) {

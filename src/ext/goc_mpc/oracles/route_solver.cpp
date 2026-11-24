@@ -37,7 +37,8 @@ constexpr double kMinStep = 1e-3;
 struct Option {
 	int group;
 	const AssignmentGuess* guess;
-	const std::vector<int>* objects;  // null: the option covers every column
+	// The object cells (object, node) it covers; null: every column.
+	const std::vector<std::pair<int, int>>* objects;
 };
 
 // An ordering guard as a RouteGuard over the subgraph's variable rows.
@@ -183,7 +184,7 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 
 	// What the solve selects from: one option per group. With per-coupling
 	// choices (guess.couplings), a group per coupling, an option per
-	// feasible assignment of its variables, covering the coupling's objects
+	// feasible assignment of its variables, covering the coupling's object cells
 	// and its agents' visits; otherwise one group of the whole feasible
 	// assignments.
 	std::vector<Option> choices;
@@ -194,7 +195,7 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 				out.log.push_back(fmt::format("coupling of variables {} has no feasible option", c.variables));
 				return out;
 			}
-			for (const AssignmentGuess& o : c.feasible) choices.push_back({n_groups, &o, &c.objects});
+			for (const AssignmentGuess& o : c.feasible) choices.push_back({n_groups, &o, &c.object_nodes});
 			++n_groups;
 		}
 	} else {
@@ -583,9 +584,11 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 			out.X = o.X;
 			continue;
 		}
-		for (int obj : *choices[f].objects) {
-			const int off = graph.object_col_offset(obj), w = graph.object_ambient_dim(obj);
-			out.X.middleCols(off, w) = o.X.middleCols(off, w);
+		for (const auto& [obj, node] : *choices[f].objects) {
+			const auto r = std::find(nodes.begin(), nodes.end(), node);
+			if (r == nodes.end()) continue;
+			const int off = graph.object_col_offset(obj), w = graph.object_ambient_dim(obj), row = r - nodes.begin();
+			out.X.row(row).segment(off, w) = o.X.row(row).segment(off, w);
 		}
 		for (int j = 0; j < n_A; ++j) {
 			const int off = graph.agent_col_offset(j), w = graph.robot_ambient_dim(j);

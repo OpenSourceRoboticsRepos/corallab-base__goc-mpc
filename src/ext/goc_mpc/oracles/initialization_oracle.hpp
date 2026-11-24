@@ -68,12 +68,14 @@ struct AssignmentGuess {
 	std::vector<std::vector<int>> routes;
 };
 
-// One coupling's options (see variable_couplings.hpp): the guesses of the
-// assignments of its variables the oracle tried that violate nothing. An
-// option's X and routes cover only the coupling: its agents' columns at the
-// nodes they visit and its objects' columns.
+// One coupling's options: the guesses of the assignments of its variables
+// the oracle tried that violate nothing. An option's X and routes cover only
+// the coupling: its agents' columns at the nodes they visit and its object
+// cells. With no variables, one option: what every coupling shares.
 struct CouplingOptions {
 	std::vector<int> variables, objects, agents, nodes;
+	// The object cells (object, node) its options cover.
+	std::vector<std::pair<int, int>> object_nodes;
 	std::vector<AssignmentGuess> feasible;
 	// As InitialGuess::infeasible_assignments, over the coupling's variables.
 	std::vector<std::vector<std::pair<int, int>>> infeasible_assignments;

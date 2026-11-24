@@ -72,12 +72,15 @@ public:
 	// ik_solvers per agent id (an agent without one is never set by IK);
 	// collision_checker null: nothing collides. propagations bounds the runs
 	// per assignment. threads > 1 needs C++ (GIL-free) IK solvers and
-	// checker. local_agents: the agents step 2b solves.
+	// checker. local_agents: the agents step 2b solves. With per_coupling,
+	// dependency_couplings couples variables by what their values depend on
+	// (else by the entities each relation references).
 	explicit PropagationOracle(std::map<int, std::shared_ptr<IkSolver>> ik_solvers,
 				   std::shared_ptr<CollisionChecker> collision_checker = nullptr, int max_assignments = 64,
 				   int samples = 64, int propagations = 1024, int threads = 1, double tolerance = 1e-6,
 				   std::set<int> local_agents = {},
-				   LocalNLPSolver local_solver = LocalNLPSolver::kProxQPLM, bool per_coupling = false);
+				   LocalNLPSolver local_solver = LocalNLPSolver::kProxQPLM, bool per_coupling = false,
+				   bool dependency_couplings = true);
 
 	InitialGuess Initialize(const InitializationRequest& request) const override;
 
@@ -87,9 +90,11 @@ public:
 	int samples() const { return _samples; }
 	int propagations() const { return _propagations; }
 	int threads() const { return _threads; }
+	double tolerance() const { return _tolerance; }
 	const std::set<int>& local_agents() const { return _local_agents; }
 	LocalNLPSolver local_solver() const { return _local_solver; }
 	bool per_coupling() const { return _per_coupling; }
+	bool dependency_couplings() const { return _dependency_couplings; }
 
 private:
 	std::map<int, std::shared_ptr<IkSolver>> _ik_solvers;
@@ -100,4 +105,5 @@ private:
 	std::set<int> _local_agents;
 	LocalNLPSolver _local_solver;
 	bool _per_coupling;
+	bool _dependency_couplings;
 };
