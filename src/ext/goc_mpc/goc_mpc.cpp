@@ -346,6 +346,8 @@ void init_submodule_goc_mpc(py::module_& m) {
 		     py::arg("u"),
 		     py::arg("v"),
 		     py::arg("minimum_time_delta"))
+		// {(u, v): minimum time delta} for every add_edge_min_tau_constraint.
+		.def_readonly("edge_min_tau_map", &GraphOfConstraints::edge_to_min_tau_map)
 		.def("set_node_dwell", &GraphOfConstraints::set_node_dwell,
 		     py::arg("node"), py::arg("seconds"))
 		.def("get_node_dwell", &GraphOfConstraints::get_node_dwell, py::arg("node"))
