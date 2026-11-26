@@ -277,8 +277,14 @@ class TracedTimingMPC:
             planner_kwargs: Mapping | None = None,
             # Per-agent `plan(start, goal) -> (K, dim)` path over the agent's
             # leading `dim` columns, from start[:dim] to goal[:dim], or None.
-            # An agent's planner takes the place of its field.
+            # An agent's planner takes the place of its field. A planner with
+            # a `plan_batch([(start, goal), ...]) -> [path, ...]` method gets
+            # all of a solve's segments of its agent in one call.
             segment_planners: Sequence[Callable | None] | None = None,
+            # How many of each agent's next segments a solve plans (through
+            # its segment planner or field); the later ones are straight
+            # segments between their waypoints. None plans them all.
+            planned_segments: int | None = None,
     ):
         if len(fields) != graph.num_agents:
             raise ValueError(f"fields has {len(fields)} entries for {graph.num_agents} agents")
@@ -295,6 +301,9 @@ class TracedTimingMPC:
         self.last_failed_segments = 0
         self.rdp_tolerance = rdp_tolerance
         self.max_points_per_segment = max_points_per_segment
+        if planned_segments is not None and planned_segments < 0:
+            raise ValueError(f"planned_segments must be >= 0 or None, got {planned_segments}")
+        self.planned_segments = planned_segments
 
         cost_args = (time_cost, time_cost2, acceleration_cost, energy_cost,
                      arclength_cost, max_vel, max_acc, max_jerk)
@@ -353,13 +362,10 @@ class TracedTimingMPC:
                     for agent, start, goal in segments]
         traced = [None] * len(segments)
         groups = {}
+        by_planner = {}
         for k, (agent, start, goal) in enumerate(segments):
-            plan = self.segment_planners[agent]
-            if plan is not None:
-                lead = np.asarray(plan(start, goal), dtype=float)
-                dim = lead.shape[1]
-                lead[0], lead[-1] = start[:dim], goal[:dim]
-                traced[k] = _interpolate_trailing(lead, start, goal, self._torus[agent])
+            if self.segment_planners[agent] is not None:
+                by_planner.setdefault(agent, []).append(k)
                 continue
             spec = self.fields[agent]
             if spec is None:
@@ -367,6 +373,19 @@ class TracedTimingMPC:
                 continue
             planner = self.planner or getattr(getattr(spec.field, "method", None), "default_planner", "mppi")
             groups.setdefault((id(spec.field), planner), []).append(k)
+        for agent, ks in by_planner.items():
+            plan = self.segment_planners[agent]
+            pairs = [(segments[k][1], segments[k][2]) for k in ks]
+            if hasattr(plan, "plan_batch"):
+                leads = plan.plan_batch(pairs)
+            else:
+                leads = [plan(start, goal) for start, goal in pairs]
+            for k, lead in zip(ks, leads):
+                _agent, start, goal = segments[k]
+                lead = np.array(lead, dtype=float)
+                dim = lead.shape[1]
+                lead[0], lead[-1] = start[:dim], goal[:dim]
+                traced[k] = _interpolate_trailing(lead, start, goal, self._torus[agent])
         if not groups:
             return traced
 
@@ -490,9 +509,19 @@ class TracedTimingMPC:
                 ])
             agent_segments.append(self._agent_segments(x0_i, wps_i) if len(node_ids_i) else [])
 
-        traced = self.plan_segments([(i, start, goal)
-                                     for i, segments in enumerate(agent_segments)
-                                     for start, goal in segments])
+        # The first `planned_segments` of each agent's segments are planned;
+        # the rest stay straight between their waypoints.
+        n_planned = [len(segments) if self.planned_segments is None else min(len(segments), self.planned_segments)
+                     for segments in agent_segments]
+        planned = self.plan_segments([(i, start, goal)
+                                      for i, segments in enumerate(agent_segments)
+                                      for start, goal in segments[:n_planned[i]]])
+        traced = []
+        for i, segments in enumerate(agent_segments):
+            traced += planned[:n_planned[i]]
+            planned = planned[n_planned[i]:]
+            traced += [np.stack([np.asarray(start, dtype=float), np.asarray(goal, dtype=float)])
+                       for start, goal in segments[n_planned[i]:]]
         agent_dense_wps = []
         agent_dense_node_ids = []
         for i, segments in enumerate(agent_segments):
