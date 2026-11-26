@@ -54,7 +54,7 @@ std::vector<Eigen::VectorXd> Branches(const UrDhParameters& dh, const Eigen::Iso
 	for (const double theta1 : {psi + phi + M_PI / 2, psi - phi + M_PI / 2}) {
 		const double s1 = std::sin(theta1), c1 = std::cos(theta1);
 		double theta5_pos;
-		if (!Acos((p06.x() * s1 - p06.y() * c1 - dh.d4) / dh.d5, &theta5_pos)) continue;
+		if (!Acos((p06.x() * s1 - p06.y() * c1 - dh.d4) / dh.d6, &theta5_pos)) continue;
 		for (const double theta5 : {theta5_pos, -theta5_pos}) {
 			const double s5 = std::sin(theta5);
 			const double theta6 =
