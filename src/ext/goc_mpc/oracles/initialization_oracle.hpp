@@ -50,7 +50,7 @@ struct CandidateSet {
 	// The assignments (global variable id -> agent) that asked for this pose.
 	std::vector<std::map<int, int>> assignments;
 	// Every solution the IK solver gave, and the collision-free ones, nearest
-	// the agent's x0 first.
+	// the agent's IK reference first.
 	int ik_solutions = 0;
 	std::vector<Eigen::VectorXd> configurations;
 	// What each colliding solution hit.

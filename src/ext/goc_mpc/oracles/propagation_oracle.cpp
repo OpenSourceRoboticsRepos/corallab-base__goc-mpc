@@ -1033,6 +1033,45 @@ private:
 		return q;
 	}
 
+	// The latest node before sg (by the hard orderings) where agent j has
+	// a configuration and visits the same way -- required at both, or
+	// through the same assignable variable -- else -1.
+	int ForcedPredecessor(int sg, int j) const {
+		const RoutingPresolve& pre = m.c.pre;
+		std::set<int> roles;
+		for (int var : pre.roles_at[sg]) {
+			const auto it = m.asg.find(var);
+			if (it != m.asg.end() && it->second == j) roles.insert(var);
+		}
+		const bool required = pre.required_at[sg].contains(j);
+		int best = -1;
+		for (int p = 0; p < m.n_V; ++p) {
+			if (p == sg || !pre.before[p][sg] || pre.before[sg][p]) continue;
+			if (!m.visits[p].contains(j) || !BlockKnown(p, j)) continue;
+			bool same = required && pre.required_at[p].contains(j);
+			for (int var : pre.roles_at[p]) same = same || roles.contains(var);
+			if (same && (best < 0 || m.c.rank[p] > m.c.rank[best])) best = p;
+		}
+		return best;
+	}
+
+	static std::string ReferenceName(int node) { return node < 0 ? std::string("x0") : fmt::format("node {}", node); }
+
+	// Agent j's IK reference at sg: its configuration at sg's forced
+	// predecessor (ForcedPredecessor), else x0; clamped into its bounds at
+	// sg. `from`: the predecessor's node id, or -1 for x0.
+	Eigen::VectorXd RouteReference(int sg, int j, int* from) const {
+		const int p = ForcedPredecessor(sg, j);
+		*from = p >= 0 ? m.c.node_of[p] : -1;
+		if (p < 0) return X0Reference(sg, j);
+		Eigen::VectorXd q = Block(p, j);
+		for (int k = 0; k < q.size(); ++k) {
+			const Cell& cell = m.cells[m.Find(Cell::kConfig, sg, j, k)];
+			q(k) = std::clamp(q(k), cell.lb, std::max(cell.lb, cell.ub));
+		}
+		return q;
+	}
+
 	// The agent's configuration at sg it would start from: the previous
 	// guess there, else x0; clamped into its bounds.
 	Eigen::VectorXd Reference(int sg, int j) const {
@@ -1270,7 +1309,8 @@ private:
 		request.world_T_link.linear() = R;
 		const Eigen::Vector3d p(values[ids[0]].v, values[ids[1]].v, values[ids[2]].v);
 		request.world_T_link.translation() = p;
-		request.reference = X0Reference(sg, j);
+		int reference_node = -1;
+		request.reference = RouteReference(sg, j, &reference_node);
 		request.lower.resize(d);
 		request.upper.resize(d);
 		for (int k = 0; k < d; ++k) {
@@ -1341,10 +1381,11 @@ private:
 		SetBlock(sg, j, free[option], source);
 		cell_candidates.chosen = option;
 		out.candidates.push_back(std::move(cell_candidates));
-		out.log.push_back(fmt::format("{}: IK -> {} branches, {} collision-free{}; choice {} takes #{}: q = [{:.4f}]",
+		out.log.push_back(fmt::format("{}: IK -> {} branches, {} collision-free{}, nearest {}; choice {} takes #{}: q "
+					      "= [{:.4f}]",
 					      at, q.size(), free.size(),
-					      hits.empty() ? "" : fmt::format(" (rejected: {})", fmt::join(hits, "; ")), choice,
-					      option, fmt::join(free[option], ", ")));
+					      hits.empty() ? "" : fmt::format(" (rejected: {})", fmt::join(hits, "; ")),
+					      ReferenceName(reference_node), choice, option, fmt::join(free[option], ", ")));
 		return 1;
 	}
 
@@ -1360,8 +1401,8 @@ private:
 	// smooth form, inequalities) bounds a RotationSetSampler; each batch's
 	// rotations go through IK, the configurations through the collision
 	// checker, and the choice takes the collision-free configurations
-	// nearest the reference, batch by batch (never exhaustive). 1: set, 0:
-	// not this case, -1: failed.
+	// nearest the RouteReference, batch by batch (never exhaustive). 1: set,
+	// 0: not this case, -1: failed.
 	int SolveSampledIK(int sg, int j, const std::string& link, const IkSolver& solver) {
 		const auto& g = m.g;
 		const int d = g.robot_ambient_dim(j), node = m.c.node_of[sg];
@@ -1469,7 +1510,8 @@ private:
 		request.agent = j;
 		request.link = link;
 		request.world_T_link.translation() = Eigen::Vector3d(values[pos[0]].v, values[pos[1]].v, values[pos[2]].v);
-		request.reference = X0Reference(sg, j);
+		int reference_node = -1;
+		request.reference = RouteReference(sg, j, &reference_node);
 		request.lower.resize(d);
 		request.upper.resize(d);
 		for (int k = 0; k < d; ++k) {
@@ -1557,10 +1599,10 @@ private:
 		cell_candidates.world_T_link = request.world_T_link;
 		cell_candidates.chosen = option;
 		out.candidates.push_back(std::move(cell_candidates));
-		out.log.push_back(fmt::format("{}: {} batches, {} rotations, {} IK solutions, {} collision-free; choice {} "
-					      "takes #{}: q = [{:.4f}]",
-					      at, batches, rotations, ik_solutions, options.size(), choice, option,
-					      fmt::join(options[option].q, ", ")));
+		out.log.push_back(fmt::format("{}: {} batches, {} rotations, {} IK solutions, {} collision-free, nearest {}; "
+					      "choice {} takes #{}: q = [{:.4f}]",
+					      at, batches, rotations, ik_solutions, options.size(), ReferenceName(reference_node),
+					      choice, option, fmt::join(options[option].q, ", ")));
 		return 1;
 	}
 

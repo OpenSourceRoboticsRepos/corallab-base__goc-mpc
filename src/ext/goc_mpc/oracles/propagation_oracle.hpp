@@ -25,15 +25,20 @@
 //      IkSolver gets one of that solver's configurations that is
 //      collision-free (collision_checker, against the environment and the
 //      agents already placed at the node) -- a branch choice, nearest the
-//      agent's x0 first -- and its other links follow by FK; every
+//      agent's reference first -- and its other links follow by FK; every
 //      collision-free solution goes to the guess's candidates. With the
 //      link's position known but its rotation only constrained (by
 //      equalities of any smooth form and inequalities on its entries alone,
 //      e.g. an approach cone, a free roll sign), and the agent not in
 //      `local_agents`: batches of `orientation_samples` rotations in that
 //      set (RotationSetSampler), each solved by IK, give the choice's
-//      options -- each batch's collision-free configurations nearest x0
-//      first, up to `orientation_batches` batches (never exhaustive);
+//      options -- each batch's collision-free configurations nearest the
+//      reference first, up to `orientation_batches` batches (never
+//      exhaustive). The reference is the agent's configuration at the
+//      node's forced predecessor -- the latest node before it in the hard
+//      orderings that the agent visits the same way (required at both, or
+//      through the same assignable variable) and already has a
+//      configuration for -- else its x0;
 //   2b. otherwise the earliest node's agent in `local_agents` whose
 //      configuration is unknown and constrained is solved by a local NLP
 //      (`local_solver`): its unknowns are the configuration and the node's

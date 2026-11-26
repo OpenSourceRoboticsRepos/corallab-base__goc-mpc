@@ -12,11 +12,14 @@ the approach axis, y = R[:, 1] the finger axis):
   cardinal  pitch in [10, 40] deg, fingers horizontal, approach along +-x or
             +-y (z_x * z_y == 0, a nonlinear equality).
   full      the whole rotation pinned: the existing exact IK, unchanged.
+  chain     A (full pose, behind the base) -> B (the cone) -> C (full pose),
+            hard edges: B's sampled IK is ranked by A's configuration and
+            C's exact IK by B's, not by x0.
 
-Every case checks that the guess holds, the chosen configuration's FK meets
-the constraints and is the candidate nearest x0; the cone case that both
-rolls and a spread of yaws come out, the cardinal case that the candidates
-cover the four directions.
+Every single-node case checks that the guess holds, the chosen
+configuration's FK meets the constraints and is the candidate nearest x0;
+the cone case that both rolls and a spread of yaws come out, the cardinal
+case that the candidates cover the four directions.
 
 Run: python examples/test_oracle_rotation_set.py
 """
@@ -157,8 +160,44 @@ def test_full():
     print(f"full: {len(configs)} IK branches, exact IK path")
 
 
+def test_chain():
+    cos_yaw = np.cos(np.radians(30.0)) * np.cos(PITCH)
+    behind = np.array([-0.40, -0.15, 0.30])
+    R_back = np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])  # approach along -x
+    R_full = np.array([[0.0, 0.0, 1.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]])
+    graph = GraphOfConstraints([[Block.R(6)]], [[Block.R(3)]], state_lower_bound=-LIMIT,
+                               state_upper_bound=LIMIT, robot_names=["arm"], object_names=["box"],
+                               workspace_dim=3)
+    graph.set_robot_fk(0, LINK, FK, symbolic_fk_fn=make_fk(sin, cos))
+    a, b, c = graph.structure.add_nodes(3)
+    graph.structure.add_edge(a, b, True)
+    graph.structure.add_edge(b, c, True)
+    pos = graph.agent_link_pos(0, LINK)
+    R = np.asarray(graph.agent_link_rot(0, LINK)).reshape(3, 3)
+    graph.add_constraint(a, logical_and(*eq(pos, behind), *eq(R.flatten(), R_back.flatten())))
+    graph.add_constraint(b, eq(pos, TARGET))
+    graph.add_constraint(b, logical_and(R[2, 2] == -np.sin(PITCH), R[2, 1] == 0.0, R[0, 2] >= cos_yaw))
+    graph.add_constraint(c, logical_and(*eq(pos, TARGET + np.array([0.0, 0.1, 0.0])),
+                                        *eq(R.flatten(), R_full.flatten())))
+    guess = oracle().initialize_graph(graph, [a, b, c], X0)
+    assert guess.success, (guess.violations, guess.log)
+    rows = {node: guess.X[k, :6] for k, node in enumerate(guess.nodes)}
+    for prev, node in ((a, b), (b, c)):
+        (cands,) = [cs for cs in guess.candidates if cs.node == node and cs.agent == 0]
+        configs = [np.asarray(q) for q in cands.configurations]
+        to_prev = [np.linalg.norm(q - rows[prev]) for q in configs]
+        assert to_prev == sorted(to_prev), (node, to_prev)
+        assert cands.chosen == 0 and np.allclose(configs[0], rows[node]), node
+        assert any(f"nearest node {prev}" in line for line in guess.log), guess.log
+        nearest_x0 = min(configs, key=lambda q: np.linalg.norm(q - X0[:6]))
+        print(f"chain: node {node} takes the candidate nearest node {prev} "
+              f"(|dq| {to_prev[0]:.2f}); the one nearest x0 is {np.linalg.norm(nearest_x0 - rows[prev]):.2f} away")
+    print(f"chain: A base {rows[a][0]:.2f}, B base {rows[b][0]:.2f}, C base {rows[c][0]:.2f}")
+
+
 if __name__ == "__main__":
     test_cone()
     test_cardinal()
     test_full()
+    test_chain()
     print("ALL OK")
