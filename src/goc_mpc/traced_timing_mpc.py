@@ -163,6 +163,80 @@ def _resample_by_arclength(path, n_points):
     ], axis=1)
 
 
+def _interpolate_on_spec(a, b, t, spec):
+    """Rows of the per-block interpolation from `a` to `b` (an agent's ambient
+    rows) at fractions `t` (n,): R linearly, Torus the short way and wrapped,
+    SO3Quat by slerp (the nearer sign of `b`), SO3Mat linearly and projected
+    back onto SO(3)."""
+    t = np.asarray(t, dtype=float)[:, None]
+    out, col = [], 0
+    for block in spec:
+        ca, cb = a[col:col + block.size], b[col:col + block.size]
+        if block.type == BlockType.Torus:
+            delta = (cb - ca + np.pi) % (2.0 * np.pi) - np.pi
+            out.append((ca + t * delta + np.pi) % (2.0 * np.pi) - np.pi)
+        elif block.type == BlockType.SO3Quat:
+            qa, qb = ca / np.linalg.norm(ca), cb / np.linalg.norm(cb)
+            if np.dot(qa, qb) < 0.0:
+                qb = -qb
+            angle = np.arccos(np.clip(np.dot(qa, qb), -1.0, 1.0))
+            if angle < 1e-9:
+                q = np.repeat(qa[None], len(t), axis=0)
+            else:
+                q = (np.sin((1.0 - t) * angle) * qa + np.sin(t * angle) * qb) / np.sin(angle)
+            out.append(q / np.linalg.norm(q, axis=1, keepdims=True))
+        elif block.type == BlockType.SO3Mat:
+            mats = []
+            for ti in t[:, 0]:
+                u, _sv, vt = np.linalg.svd(((1.0 - ti) * ca + ti * cb).reshape(3, 3))
+                r = u @ vt
+                if np.linalg.det(r) < 0.0:
+                    u[:, -1] *= -1.0
+                    r = u @ vt
+                mats.append(r.reshape(-1))
+            out.append(np.asarray(mats))
+        else:
+            out.append(ca + t * (cb - ca))
+        col += block.size
+    return np.concatenate(out, axis=1)
+
+
+def _edge_length(a, b, spec):
+    """The distance from `a` to `b` (an agent's ambient rows) on its blocks'
+    manifolds: R and wrapped Torus differences, and the rotation angle of
+    SO3Quat and SO3Mat blocks, combined as a Euclidean norm."""
+    parts, col = [], 0
+    for block in spec:
+        ca, cb = a[col:col + block.size], b[col:col + block.size]
+        if block.type == BlockType.Torus:
+            parts.append((cb - ca + np.pi) % (2.0 * np.pi) - np.pi)
+        elif block.type == BlockType.SO3Quat:
+            dot = abs(np.dot(ca, cb)) / (np.linalg.norm(ca) * np.linalg.norm(cb))
+            parts.append([2.0 * np.arccos(np.clip(dot, -1.0, 1.0))])
+        elif block.type == BlockType.SO3Mat:
+            cos = (np.trace(ca.reshape(3, 3).T @ cb.reshape(3, 3)) - 1.0) / 2.0
+            parts.append([np.arccos(np.clip(cos, -1.0, 1.0))])
+        else:
+            parts.append(cb - ca)
+        col += block.size
+    return float(np.linalg.norm(np.concatenate([np.ravel(p) for p in parts])))
+
+
+def _subdivide(path, spacing, spec):
+    """`path` (K, ambient) with every edge longer than `spacing` (on the
+    blocks' manifolds, `_edge_length`) split into equal pieces no longer than
+    it, the new points interpolated on each block's own manifold
+    (`_interpolate_on_spec`)."""
+    path = np.asarray(path, dtype=float)
+    rows = [path[0]]
+    for a, b in zip(path[:-1], path[1:]):
+        n = max(1, int(np.ceil(_edge_length(a, b, spec) / spacing)))
+        if n > 1:
+            rows.extend(_interpolate_on_spec(a, b, np.arange(1, n) / n, spec))
+        rows.append(b)
+    return np.asarray(rows)
+
+
 def _torus_columns(spec) -> np.ndarray:
     """Boolean mask over an agent's ambient columns: True on Torus blocks."""
     return np.concatenate([np.full(b.size, b.type == BlockType.Torus) for b in spec]).astype(bool)
@@ -272,6 +346,14 @@ class TracedTimingMPC:
             # `_resample_by_arclength` uses when rdp_tolerance is None.
             max_points_per_segment: int | None = 8,
             *,
+            # After RDP, every edge of a segment's polyline longer than this
+            # (on the blocks' manifolds: wrapped angles, rotation angles) is
+            # split into equal pieces no longer than it,
+            # the new knots interpolated on each block's manifold, and
+            # max_points_per_segment no longer caps the count. Long straight
+            # edges are where a cubic through sparse knots bows away from the
+            # path. None (the default) adds no knots.
+            max_knot_spacing: float | None = None,
             # `None` uses each field's method's own default planner.
             planner: str | None = None,
             planner_kwargs: Mapping | None = None,
@@ -301,6 +383,9 @@ class TracedTimingMPC:
         self.last_failed_segments = 0
         self.rdp_tolerance = rdp_tolerance
         self.max_points_per_segment = max_points_per_segment
+        if max_knot_spacing is not None and not max_knot_spacing > 0.0:
+            raise ValueError(f"max_knot_spacing must be > 0 or None, got {max_knot_spacing}")
+        self.max_knot_spacing = max_knot_spacing
         if planned_segments is not None and planned_segments < 0:
             raise ValueError(f"planned_segments must be >= 0 or None, got {planned_segments}")
         self.planned_segments = planned_segments
@@ -457,11 +542,13 @@ class TracedTimingMPC:
             if self.rdp_tolerance is not None:
                 chord = np.linalg.norm(np.asarray(goal) - np.asarray(start))
                 traced = _rdp(traced, self.rdp_tolerance * chord)
-                if (self.max_points_per_segment is not None
+                if (self.max_knot_spacing is None and self.max_points_per_segment is not None
                         and len(traced) > self.max_points_per_segment):
                     traced = _resample_by_arclength(traced, self.max_points_per_segment)
-            elif self.max_points_per_segment is not None:
+            elif self.max_knot_spacing is None and self.max_points_per_segment is not None:
                 traced = _resample_by_arclength(traced, self.max_points_per_segment)
+            if self.max_knot_spacing is not None:
+                traced = _subdivide(traced, self.max_knot_spacing, self.graph._robot_specs[agent])
             # traced[0] == start (already accounted for -- either dropped
             # here for k==0 since x0_i isn't part of the dense array, or
             # already appended as the previous segment's goal); keep

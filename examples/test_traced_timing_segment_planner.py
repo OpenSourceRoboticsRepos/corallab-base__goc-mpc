@@ -9,6 +9,10 @@ On a three-node chain, a planner with `plan_batch` gets all of a solve's
 segments in one call, and `planned_segments=1` plans only the first: the
 later segments stay straight (no traced interior waypoint).
 
+`max_knot_spacing` splits long polyline edges into knots no farther apart
+than it, interpolated per block: R linearly, Torus the short way across
++-pi, SO3Quat by slerp (unit quaternions).
+
 Run:
     python examples/test_traced_timing_segment_planner.py
 """
@@ -52,6 +56,7 @@ def main():
     assert ids == [-1, nodes[0]], ids
     assert np.allclose(wps[0, :2], VIA), wps
     test_batch_and_planned_segments(spec)
+    test_knot_spacing(spec)
     print("OK")
 
 
@@ -96,6 +101,46 @@ def test_batch_and_planned_segments(spec):
         assert ids == expected, (planned, ids)
         assert planner.batches == [3 if planned is None else 1], (planned, planner.batches)
         print(f"planned_segments={planned}: one plan_batch call of {planner.batches[0]}, nodes {ids}")
+
+
+def test_knot_spacing(spec):
+    from goc_mpc._ext.configuration_spline import CubicConfigurationSpline
+    from goc_mpc.traced_timing_mpc import _subdivide
+
+    path = np.array([[0.0, 0.0, 3.0], [1.0, 0.0, -3.0]])
+    dense = _subdivide(path, 0.3, spec)
+    # The edge: 1 in (x, y) and 2pi - 6 = 0.28 rad of heading across +-pi, so 1.04 long: 4 pieces.
+    steps = np.linalg.norm(np.diff(dense[:, :2], axis=0), axis=1)
+    assert len(dense) == 5 and steps.max() <= 0.3 + 1e-12, dense
+    heading = dense[:, 2]
+    assert np.all(np.abs(heading) >= 3.0 - 1e-9), f"heading takes the long way: {heading}"
+
+    qa, qb = np.array([1.0, 0.0, 0.0, 0.0]), np.array([0.0, 0.0, 0.0, -1.0])  # 180 deg about z
+    dense_q = _subdivide(np.stack([qa, qb]), 0.2, [Block.SO3Quat()])
+    assert len(dense_q) > 2 and np.allclose(np.linalg.norm(dense_q, axis=1), 1.0), dense_q
+
+    graph = GraphOfConstraints([spec], [], state_lower_bound=-5.0, state_upper_bound=5.0,
+                               robot_names=["base"], object_names=[], workspace_dim=2)
+    q = graph.agent_q(0)
+    (node,) = graph.structure.add_nodes(1)
+    for k in range(3):
+        graph.add_constraint(node, q[k] == float(GOAL[k]))
+    waypoints = np.zeros((graph.structure.num_nodes, 3))
+    waypoints[node] = GOAL
+    counts = []
+    for spacing in (None, 0.5):
+        timing = TracedTimingMPC(graph, [CubicConfigurationSpline(spec)], [None], segment_planners=[route],
+                                 max_knot_spacing=spacing)
+        assert timing.solve(START, np.zeros(3), [node], waypoints, np.array([], dtype=int))
+        ids = list(timing.view_agent_nodes_list()[0])
+        wps = np.asarray(timing.view_wps_list()[0])
+        if spacing is not None:
+            # START -> VIA -> GOAL: (x, y) edges of 2.24 and a heading that stays at +-pi.
+            prev = np.vstack([START[None, :2], wps[:-1, :2]])
+            assert np.linalg.norm(wps[:, :2] - prev, axis=1).max() <= spacing + 1e-9
+        counts.append(len(ids))
+    assert counts[1] > counts[0], counts
+    print(f"max_knot_spacing: {counts[0]} knots without, {counts[1]} at 0.5")
 
 
 if __name__ == "__main__":
