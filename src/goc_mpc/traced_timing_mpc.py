@@ -518,7 +518,7 @@ class TracedTimingMPC:
         positions = [x0_i] + list(coarse_wps_i)
         return [(positions[k], positions[k + 1]) for k in range(len(positions) - 1)]
 
-    def _agent_dense_wps_and_ids(self, agent, coarse_node_ids, segments, traced_segments):
+    def _agent_dense_wps_and_ids(self, agent, coarse_node_ids, segments, traced_segments, planned=None):
         """Concatenates an agent's traced segments (`segments`' (start, goal)
         pairs, see `_agent_segments`, as planned by `plan_segments`) into one
         dense (K, dim) waypoint matrix plus a parallel length-K list of real
@@ -526,7 +526,8 @@ class TracedTimingMPC:
         agent's current position itself is never included in the returned
         arrays, matching build_dense_graph_timing_problem's wps_i convention
         (x0/v0 are solve_dense()'s own separate boundary-condition
-        arguments).
+        arguments). Only the first `planned` segments (None: all) were
+        planned; `max_knot_spacing` splits only theirs, the rest being straight.
         """
         if len(coarse_node_ids) == 0:
             return np.zeros((0, self.graph.robot_ambient_dim(agent))), []
@@ -547,7 +548,7 @@ class TracedTimingMPC:
                     traced = _resample_by_arclength(traced, self.max_points_per_segment)
             elif self.max_knot_spacing is None and self.max_points_per_segment is not None:
                 traced = _resample_by_arclength(traced, self.max_points_per_segment)
-            if self.max_knot_spacing is not None:
+            if self.max_knot_spacing is not None and (planned is None or k < planned):
                 traced = _subdivide(traced, self.max_knot_spacing, self.graph._robot_specs[agent])
             # traced[0] == start (already accounted for -- either dropped
             # here for k==0 since x0_i isn't part of the dense array, or
@@ -613,7 +614,8 @@ class TracedTimingMPC:
         agent_dense_node_ids = []
         for i, segments in enumerate(agent_segments):
             traced_i, traced = traced[:len(segments)], traced[len(segments):]
-            dense_wps, dense_ids = self._agent_dense_wps_and_ids(i, agent_nodes[i], segments, traced_i)
+            dense_wps, dense_ids = self._agent_dense_wps_and_ids(i, agent_nodes[i], segments, traced_i,
+                                                                 planned=n_planned[i])
             agent_dense_wps.append(dense_wps)
             agent_dense_node_ids.append(dense_ids)
 

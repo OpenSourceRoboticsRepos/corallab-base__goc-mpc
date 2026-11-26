@@ -142,6 +142,25 @@ def test_knot_spacing(spec):
     assert counts[1] > counts[0], counts
     print(f"max_knot_spacing: {counts[0]} knots without, {counts[1]} at 0.5")
 
+    # Beyond planned_segments the straight segments get no extra knots.
+    chain = GraphOfConstraints([spec], [], state_lower_bound=-5.0, state_upper_bound=5.0,
+                               robot_names=["base"], object_names=[], workspace_dim=2)
+    qc = chain.agent_q(0)
+    a, b = chain.structure.add_nodes(2)
+    goals = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    for node, goal in zip((a, b), goals):
+        for k in range(3):
+            chain.add_constraint(node, qc[k] == float(goal[k]))
+    chain.structure.add_edge(a, b, True)
+    wp = np.zeros((chain.structure.num_nodes, 3))
+    wp[[a, b]] = goals
+    timing = TracedTimingMPC(chain, [CubicConfigurationSpline(spec)], [None], segment_planners=[route],
+                             max_knot_spacing=0.5, planned_segments=1)
+    assert timing.solve(np.array([-2.0, 0.0, 0.0]), np.zeros(3), [a, b], wp, np.array([], dtype=int))
+    ids = list(timing.view_agent_nodes_list()[0])
+    assert ids[-2:] == [a, b], ids  # the straight second segment: no interior knot
+    print(f"max_knot_spacing + planned_segments=1: nodes {ids}")
+
 
 if __name__ == "__main__":
     main()
