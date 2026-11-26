@@ -802,12 +802,16 @@ std::tuple<std::vector<std::optional<int>>,
 	// spuriously flag an edge two agents both legitimately continue
 	// through). A LESS_THAN/EQUAL interaction is only needed for agent
 	// pairs that don't already share continuity through their own,
-	// already-tracked per-agent node list.
+	// already-tracked per-agent node list -- except an edge with a minimum
+	// time delta (add_edge_min_tau_constraint): its own node order keeps the
+	// pair ordered, not the delta, so a same-agent LESS_THAN row carries it.
 	auto add_interactions = [&](const std::set<int>& owners_u, const std::set<int>& owners_v,
 	                            int node_u, int node_v, AgentInteraction::Type type) {
+		const auto min_tau = edge_to_min_tau_map.find({node_u, node_v});
+		const bool timed = min_tau != edge_to_min_tau_map.end() && min_tau->second > 0.0;
 		for (int ag_i : owners_u) {
 			for (int ag_j : owners_v) {
-				if (type == AgentInteraction::Type::LESS_THAN && ag_i == ag_j) continue;
+				if (type == AgentInteraction::Type::LESS_THAN && ag_i == ag_j && !timed) continue;
 				if (type == AgentInteraction::Type::EQUAL && ag_j <= ag_i) continue;
 				agent_interactions.emplace_back(ag_i, -1, ag_j, -1, node_u, node_v, type);
 			}
