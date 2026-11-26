@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstdio>
 #include "graph_timing_mpc.hpp"
 
 #include <algorithm>
@@ -248,15 +250,27 @@ std::optional<Eigen::VectorXd> SolveTauQp(const Eigen::MatrixXd& H, const Eigen:
 					  const Eigen::VectorXd& hi) {
 	const int nt = static_cast<int>(H.rows()), n_eq = static_cast<int>(tc.A.rows()),
 		  n_lt = static_cast<int>(tc.C.rows());
+	// Each interaction row sums an agent's taus up to a node, so a long route
+	// gives rows of norm ~sqrt(knots) beside the unit tau-box rows: scaled to
+	// unit norm (the same constraints) for conditioning.
+	const Eigen::VectorXd c_norm = tc.C.rowwise().norm().cwiseMax(1.0);
+	const Eigen::VectorXd a_norm = tc.A.rowwise().norm().cwiseMax(1.0);
 	Eigen::MatrixXd C(n_lt + nt, nt);
-	C << tc.C, Eigen::MatrixXd::Identity(nt, nt);
+	C << c_norm.cwiseInverse().asDiagonal() * tc.C, Eigen::MatrixXd::Identity(nt, nt);
 	Eigen::VectorXd l(n_lt + nt), u(n_lt + nt);
 	l << Eigen::VectorXd::Constant(n_lt, -kProxInf), lo;
-	u << u_lt, hi;
+	u << u_lt.cwiseQuotient(c_norm), hi;
 	psp::dense::QP<double> qp(nt, n_eq, n_lt + nt);
 	qp.settings.eps_abs = 1e-10;
+	// A step QP always has a feasible point (the zero step, or the projection's
+	// start): ProxQP's infeasibility test misfires on the ill-conditioned
+	// reduced Hessians of densely knotted routes, so it is made strict.
+	qp.settings.eps_primal_inf = 1e-14;
+	qp.settings.eps_dual_inf = 1e-14;
+	qp.settings.max_iter = 10000;
 	if (n_eq > 0) {
-		qp.init(H, g, tc.A, b_eq, C, l, u);
+		const Eigen::MatrixXd A = a_norm.cwiseInverse().asDiagonal() * tc.A;
+		qp.init(H, g, A, b_eq.cwiseQuotient(a_norm), C, l, u);
 	} else {
 		qp.init(H, g, proxsuite::nullopt, proxsuite::nullopt, C, l, u);
 	}
