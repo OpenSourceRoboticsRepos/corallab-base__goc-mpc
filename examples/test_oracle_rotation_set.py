@@ -11,6 +11,8 @@ the approach axis, y = R[:, 1] the finger axis):
             (finger axis sign) are in the set.
   cardinal  pitch in [10, 40] deg, fingers horizontal, approach along +-x or
             +-y (z_x * z_y == 0, a nonlinear equality).
+  free yaw  pitch fixed, fingers horizontal, any yaw: equalities that step 1
+            solves on their own, leaving the other entries unread.
   full      the whole rotation pinned: the existing exact IK, unchanged.
   chain     A (full pose, behind the base) -> B (the cone) -> C (full pose),
             hard edges: B's sampled IK is ranked by A's configuration and
@@ -147,6 +149,18 @@ def test_cardinal():
     print(f"cardinal: {len(configs)} candidates over directions {sorted(directions)}, chosen yaw {yaw(R):.1f} deg")
 
 
+def test_free_yaw():
+    def free_yaw(R):
+        return logical_and(R[2, 2] == -np.sin(PITCH), R[2, 1] == 0.0)
+
+    q, R, configs, guess = solve(free_yaw)
+    tol = 1e-6
+    assert abs(R[2, 2] + np.sin(PITCH)) < tol and abs(R[2, 1]) < tol, R
+    yaws = [yaw(fk(c)[1]) for c in configs]
+    assert max(yaws) - min(yaws) > 180.0, yaws
+    print(f"free yaw: {len(configs)} candidates, yaws {min(yaws):.1f}..{max(yaws):.1f} deg, chosen yaw {yaw(R):.1f}")
+
+
 def test_full():
     R_full = np.array([[0.0, 0.0, 1.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]])
 
@@ -198,6 +212,7 @@ def test_chain():
 if __name__ == "__main__":
     test_cone()
     test_cardinal()
+    test_free_yaw()
     test_full()
     test_chain()
     print("ALL OK")

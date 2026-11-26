@@ -1412,17 +1412,19 @@ private:
 			if (id < 0 || !values[id].known) return 0;
 			pos.push_back(id);
 		}
-		// Rotation entry k (row major) of the link: its cell, -1 when no
-		// constraint reads it.
+		// The link's rotation entries (row major) with cells: those some
+		// constraint reads. The rotation is undetermined unless all nine
+		// are known; at least one must be read for this to be the case
+		// (a position-only pin is left to the other steps).
 		std::map<int, int> entry_of;
-		bool any_unknown = false;
+		int known = 0;
 		for (int k = 0; k < 9; ++k) {
 			const int id = m.Find(Cell::kLink, sg, j, m.wd + k, link);
 			if (id < 0) continue;
 			entry_of[id] = k;
-			any_unknown = any_unknown || !values[id].known;
+			known += values[id].known;
 		}
-		if (!any_unknown) return 0;
+		if (entry_of.empty() || known == 9) return 0;
 
 		drake::VectorX<Variable> rv(9);
 		for (int k = 0; k < 9; ++k) rv(k) = Variable(fmt::format("R{}{}", k / 3, k % 3));
