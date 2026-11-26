@@ -1,5 +1,3 @@
-#include <cstdlib>
-#include <cstdio>
 #include "graph_timing_mpc.hpp"
 
 #include <algorithm>
@@ -7,6 +5,7 @@
 #include <optional>
 #include <stdexcept>
 
+#include <Eigen/SparseCholesky>
 #include <proxsuite/proxqp/dense/dense.hpp>
 #include <proxsuite/proxqp/sparse/sparse.hpp>
 
@@ -395,6 +394,8 @@ struct SqpResult {
 // Hessian (the Schur complement f_tt - f_tv f_vv^-1 f_vt, shifted to be
 // positive definite where it isn't), each step bounded per tau relative to
 // that tau, |dtau_j| <= radius * tau_j. F's minimizers are exactly f's.
+// f_vv couples each knot's velocity only to its neighbours' (and no two
+// agents), so it is factored sparse; a dense factor is the fallback.
 SqpResult RunReducedNewton(const ProblemLayout& layout, double acceleration_cost, double time_cost,
 			   double time_cost2, int max_iterations, Eigen::VectorXd x) {
 	const TauConstraints tc = BuildTauConstraints(layout);
@@ -415,11 +416,18 @@ SqpResult RunReducedNewton(const ProblemLayout& layout, double acceleration_cost
 		Eigen::MatrixXd hess;
 		EvaluateExact(layout, acceleration_cost, time_cost, time_cost2, xr, &f, &grad, &hess);
 		if (v_cols.empty()) return {f, grad(tc.cols), hess(tc.cols, tc.cols)};
-		const Eigen::LLT<Eigen::MatrixXd> llt(hess(v_cols, v_cols));
-		xr(v_cols) -= llt.solve(Eigen::VectorXd(grad(v_cols)));
+		const Eigen::MatrixXd H_vv = hess(v_cols, v_cols);
+		const Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> ldlt(H_vv.sparseView());
+		const bool sparse = ldlt.info() == Eigen::Success;
+		std::optional<Eigen::LLT<Eigen::MatrixXd>> llt;
+		if (!sparse) llt.emplace(H_vv);
+		auto solve_vv = [&](const Eigen::MatrixXd& rhs) -> Eigen::MatrixXd {
+			return sparse ? Eigen::MatrixXd(ldlt.solve(rhs)) : Eigen::MatrixXd(llt->solve(rhs));
+		};
+		xr(v_cols) -= solve_vv(Eigen::MatrixXd(grad(v_cols))).col(0);
 		EvaluateExact(layout, acceleration_cost, time_cost, time_cost2, xr, &f, &grad, &hess);
 		const Eigen::MatrixXd H_vt = hess(v_cols, tc.cols);
-		return {f, grad(tc.cols), hess(tc.cols, tc.cols) - H_vt.transpose() * llt.solve(H_vt)};
+		return {f, grad(tc.cols), hess(tc.cols, tc.cols) - H_vt.transpose() * solve_vv(H_vt)};
 	};
 
 	Reduced cur = reduce(x);
