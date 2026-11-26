@@ -22,6 +22,7 @@
 #include "../graph_of_constraints.hpp"
 #include "../waypoint_common.hpp"
 #include "../../utils.hpp"
+#include "rotation_set_sampler.hpp"
 #include "variable_couplings.hpp"
 
 namespace {
@@ -494,6 +495,8 @@ public:
 		double tol;
 		const std::set<int>& local_agents;
 		LocalNLPSolver local_solver;
+		int orientation_samples;
+		int orientation_batches;
 	};
 
 	Model(const Context& context, const std::map<int, int>& assignment, const Scope* scope = nullptr)
@@ -1246,8 +1249,10 @@ private:
 						if (id < 0 || !values[id].known) break;
 						ids.push_back(id);
 					}
-					if (static_cast<int>(ids.size()) != m.LinkWidth()) continue;
-					return SolveIK(sg, j, link, ids, *solver->second);
+					if (static_cast<int>(ids.size()) == m.LinkWidth()) return SolveIK(sg, j, link, ids, *solver->second);
+					if (m.c.local_agents.contains(j)) continue;
+					const int r = SolveSampledIK(sg, j, link, *solver->second);
+					if (r != 0) return r;
 				}
 			}
 		}
@@ -1340,6 +1345,222 @@ private:
 					      at, q.size(), free.size(),
 					      hits.empty() ? "" : fmt::format(" (rejected: {})", fmt::join(hits, "; ")), choice,
 					      option, fmt::join(free[option], ", ")));
+		return 1;
+	}
+
+	// The option the next choice will take, before it is registered.
+	int NextOption() const {
+		const size_t choice = out.choices.size();
+		return choice < idx.size() ? idx[choice] : 0;
+	}
+
+	// Step 2, sampled rotations: the link's position is known, its rotation
+	// is read by constraints but not fully known. Every constraint whose
+	// unknowns are only this link's rotation entries (equalities of any
+	// smooth form, inequalities) bounds a RotationSetSampler; each batch's
+	// rotations go through IK, the configurations through the collision
+	// checker, and the choice takes the collision-free configurations
+	// nearest the reference, batch by batch (never exhaustive). 1: set, 0:
+	// not this case, -1: failed.
+	int SolveSampledIK(int sg, int j, const std::string& link, const IkSolver& solver) {
+		const auto& g = m.g;
+		const int d = g.robot_ambient_dim(j), node = m.c.node_of[sg];
+		std::vector<int> pos;
+		for (int k = 0; k < m.wd; ++k) {
+			const int id = m.Find(Cell::kLink, sg, j, k, link);
+			if (id < 0 || !values[id].known) return 0;
+			pos.push_back(id);
+		}
+		// Rotation entry k (row major) of the link: its cell, -1 when no
+		// constraint reads it.
+		std::map<int, int> entry_of;
+		bool any_unknown = false;
+		for (int k = 0; k < 9; ++k) {
+			const int id = m.Find(Cell::kLink, sg, j, m.wd + k, link);
+			if (id < 0) continue;
+			entry_of[id] = k;
+			any_unknown = any_unknown || !values[id].known;
+		}
+		if (!any_unknown) return 0;
+
+		drake::VectorX<Variable> rv(9);
+		for (int k = 0; k < 9; ++k) rv(k) = Variable(fmt::format("R{}{}", k / 3, k % 3));
+		Source source;
+		for (int id : pos) source.Add(values[id]);
+		std::vector<RotationRow> rows;
+		std::vector<std::string> read;
+		for (const auto& [id, k] : entry_of) {
+			if (!values[id].known) continue;
+			rows.push_back({rv(k) - values[id].v, true, m.c.tol});
+			source.Add(values[id]);
+		}
+		// Whether a constraint's unknown cells are all rotation entries of
+		// this link, at least one.
+		auto rotation_only = [&](const auto& ids) {
+			bool any = false;
+			for (int id : ids) {
+				if (values[id].known) continue;
+				if (!entry_of.contains(id)) return false;
+				any = true;
+			}
+			return any;
+		};
+		const int n_rel = static_cast<int>(m.relations.size() + promoted.size());
+		for (int r = 0; r < n_rel; ++r) {
+			const Relation& rel = Rel(r);
+			std::vector<int> ids;
+			for (const auto& [id, a] : rel.terms) ids.push_back(id);
+			if (!rotation_only(ids)) continue;
+			Expression e = rel.constant;
+			for (const auto& [id, a] : rel.terms) {
+				if (values[id].known) {
+					e += a * values[id].v;
+					source.Add(values[id]);
+				} else {
+					e += a * rv(entry_of.at(id));
+				}
+			}
+			if (const Source* from = From(r)) {
+				Merge(&source.deps, from->deps);
+				Merge(&source.choices, from->choices);
+				source.inexact = source.inexact || from->inexact;
+			}
+			if (structural) Merge(&source.deps, rel.deps);
+			source.inexact = source.inexact || !rel.exact;
+			rows.push_back({e, rel.equality, std::max(rel.tolerance, m.c.tol)});
+			read.push_back(Where(rel));
+		}
+		for (size_t i = 0; i < m.checks.size(); ++i) {
+			if (promoted_check[i]) continue;
+			const Check& check = m.checks[i];
+			std::vector<int> ids;
+			for (const auto& [v, id] : check.bind) ids.push_back(id);
+			if (!rotation_only(ids)) continue;
+			Substitution s;
+			for (const auto& [v, id] : check.bind) {
+				if (values[id].known) {
+					s[v] = values[id].v;
+					source.Add(values[id]);
+				} else {
+					s[v] = rv(entry_of.at(id));
+				}
+			}
+			if (structural) Merge(&source.deps, check.deps);
+			rows.push_back({check.e.Substitute(s), check.equality, m.c.tol});
+			read.push_back(*check.where);
+		}
+		std::unique_ptr<RotationSetSampler> sampler;
+		try {
+			sampler = std::make_unique<RotationSetSampler>(rv, std::move(rows));
+		} catch (const std::exception&) {
+			return 0;  // a row the sampler can't evaluate: not this case
+		}
+		const CollisionScene scene = Scene(sg, j, &source);
+		AddRole(sg, j, &source);
+		if (structural) {
+			int choice = -1;
+			Choose(1, false, &choice);
+			source.choices.insert(choice);
+			SetBlock(sg, j, X0Reference(sg, j), source);
+			return 1;
+		}
+
+		IkRequest request;
+		request.agent = j;
+		request.link = link;
+		request.world_T_link.translation() = Eigen::Vector3d(values[pos[0]].v, values[pos[1]].v, values[pos[2]].v);
+		request.reference = X0Reference(sg, j);
+		request.lower.resize(d);
+		request.upper.resize(d);
+		for (int k = 0; k < d; ++k) {
+			const Cell& cell = m.cells[m.Find(Cell::kConfig, sg, j, k)];
+			request.lower(k) = cell.lb;
+			request.upper(k) = cell.ub;
+		}
+		// Options, batch by batch, each batch's nearest the reference first.
+		struct Option {
+			Eigen::VectorXd q;
+			Eigen::Matrix3d R;
+		};
+		std::vector<Option> options;
+		std::vector<std::string> hits;
+		int rotations = 0, ik_solutions = 0, batches = 0;
+		const int wanted = NextOption();
+		while (batches < m.c.orientation_batches && static_cast<int>(options.size()) <= wanted) {
+			std::vector<Option> found;
+			for (const Eigen::Matrix3d& R : sampler->Sample(batches, m.c.orientation_samples)) {
+				++rotations;
+				request.world_T_link.linear() = R;
+				for (const Eigen::VectorXd& q : solver.Solve(request)) {
+					if (q.size() != d)
+						throw std::runtime_error(fmt::format(
+							"PropagationOracle: agent {}'s IK solver gave a {}-wide configuration, not {}", j,
+							q.size(), d));
+					++ik_solutions;
+					found.push_back({q, R});
+				}
+			}
+			++batches;
+			std::vector<Option> free;
+			if (m.c.checker != nullptr && !found.empty()) {
+				std::vector<Eigen::VectorXd> qs;
+				for (const Option& o : found) qs.push_back(o.q);
+				const std::vector<CollisionResult> results = m.c.checker->CheckBatch(g, j, qs, scene);
+				for (size_t b = 0; b < found.size(); ++b) {
+					if (results[b].free) free.push_back(found[b]);
+					else hits.push_back(results[b].hit);
+				}
+			} else {
+				free = std::move(found);
+			}
+			std::stable_sort(free.begin(), free.end(), [&](const Option& a, const Option& b) {
+				return (a.q - request.reference).squaredNorm() < (b.q - request.reference).squaredNorm();
+			});
+			for (Option& o : free) {
+				bool duplicate = false;
+				for (const Option& p : options) duplicate = duplicate || (p.q - o.q).norm() < 1e-6;
+				if (!duplicate) options.push_back(std::move(o));
+			}
+		}
+
+		const Eigen::Vector3d p = request.world_T_link.translation();
+		const std::string at = fmt::format("node {} agent {}: {} at p = [{:.4g}, {:.4g}, {:.4g}], rotation set ({})", node,
+						   j, link, p(0), p(1), p(2), fmt::join(read, "; "));
+		CandidateSet cell_candidates;
+		cell_candidates.node = node;
+		cell_candidates.agent = j;
+		cell_candidates.link = link;
+		cell_candidates.ik_solutions = ik_solutions;
+		cell_candidates.rejected = hits;
+		for (const Option& o : options) cell_candidates.configurations.push_back(o.q);
+		if (options.empty()) {
+			out.candidates.push_back(std::move(cell_candidates));
+			Fail(source, true,
+			     fmt::format("{}: no collision-free IK solution in {} batches ({} rotations, {} IK solutions{})", at,
+					 batches, rotations, ik_solutions,
+					 hits.empty() ? "" : fmt::format("; rejected: {}", fmt::join(hits, "; "))));
+			return -1;
+		}
+		const int count = static_cast<int>(options.size()) + (batches < m.c.orientation_batches ? 1 : 0);
+		int choice = -1;
+		const int option = Choose(count, false, &choice);
+		if (option >= static_cast<int>(options.size())) {
+			out.candidates.push_back(std::move(cell_candidates));
+			Source exhausted;
+			exhausted.choices = {choice};
+			Fail(exhausted, false, fmt::format("{}: sampled rotation choice {} exhausted", at, choice));
+			return -1;
+		}
+		source.choices.insert(choice);
+		SetBlock(sg, j, options[option].q, source);
+		request.world_T_link.linear() = options[option].R;
+		cell_candidates.world_T_link = request.world_T_link;
+		cell_candidates.chosen = option;
+		out.candidates.push_back(std::move(cell_candidates));
+		out.log.push_back(fmt::format("{}: {} batches, {} rotations, {} IK solutions, {} collision-free; choice {} "
+					      "takes #{}: q = [{:.4f}]",
+					      at, batches, rotations, ik_solutions, options.size(), choice, option,
+					      fmt::join(options[option].q, ", ")));
 		return 1;
 	}
 
@@ -2167,15 +2388,20 @@ Search Backjump(const Model& model, int propagations, int threads) {
 PropagationOracle::PropagationOracle(std::map<int, std::shared_ptr<IkSolver>> ik_solvers,
 				     std::shared_ptr<CollisionChecker> collision_checker, int max_assignments, int samples,
 				     int propagations, int threads, double tolerance, std::set<int> local_agents,
-				     LocalNLPSolver local_solver, bool per_coupling, bool dependency_couplings)
+				     LocalNLPSolver local_solver, bool per_coupling, bool dependency_couplings,
+				     int orientation_samples, int orientation_batches)
 	: _ik_solvers(std::move(ik_solvers)), _collision_checker(std::move(collision_checker)),
 	  _max_assignments(max_assignments), _samples(samples), _propagations(propagations), _threads(threads),
 	  _tolerance(tolerance), _local_agents(std::move(local_agents)), _local_solver(local_solver),
-	  _per_coupling(per_coupling), _dependency_couplings(dependency_couplings) {
+	  _per_coupling(per_coupling), _dependency_couplings(dependency_couplings),
+	  _orientation_samples(orientation_samples), _orientation_batches(orientation_batches) {
 	for (const auto& [agent, solver] : _ik_solvers)
 		if (!solver) throw std::invalid_argument(fmt::format("PropagationOracle: agent {}'s IK solver is None", agent));
-	if (max_assignments < 1 || samples < 1 || propagations < 1 || threads < 1)
-		throw std::invalid_argument("PropagationOracle: max_assignments, samples, propagations and threads must be >= 1");
+	if (max_assignments < 1 || samples < 1 || propagations < 1 || threads < 1 || orientation_samples < 1 ||
+	    orientation_batches < 1)
+		throw std::invalid_argument(
+			"PropagationOracle: max_assignments, samples, propagations, threads, orientation_samples and "
+			"orientation_batches must be >= 1");
 }
 
 InitialGuess PropagationOracle::Initialize(const InitializationRequest& request) const {
@@ -2245,7 +2471,7 @@ InitialGuess PropagationOracle::Initialize(const InitializationRequest& request)
 	const Model::Context context{graph,         subgraph,    presolve,      constraints,
 				     node_of,       rank,        request,       _ik_solvers,
 				     _collision_checker.get(), _samples, _tolerance, _local_agents,
-				     _local_solver};
+				     _local_solver, _orientation_samples, _orientation_batches};
 	InitialGuess guess;
 	guess.nodes = request.nodes;
 	auto worse = [](const Outcome& a, const Outcome& b) {

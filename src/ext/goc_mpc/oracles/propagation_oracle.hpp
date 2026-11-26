@@ -26,7 +26,14 @@
 //      collision-free (collision_checker, against the environment and the
 //      agents already placed at the node) -- a branch choice, nearest the
 //      agent's x0 first -- and its other links follow by FK; every
-//      collision-free solution goes to the guess's candidates;
+//      collision-free solution goes to the guess's candidates. With the
+//      link's position known but its rotation only constrained (by
+//      equalities of any smooth form and inequalities on its entries alone,
+//      e.g. an approach cone, a free roll sign), and the agent not in
+//      `local_agents`: batches of `orientation_samples` rotations in that
+//      set (RotationSetSampler), each solved by IK, give the choice's
+//      options -- each batch's collision-free configurations nearest x0
+//      first, up to `orientation_batches` batches (never exhaustive);
 //   2b. otherwise the earliest node's agent in `local_agents` whose
 //      configuration is unknown and constrained is solved by a local NLP
 //      (`local_solver`): its unknowns are the configuration and the node's
@@ -80,7 +87,7 @@ public:
 				   int samples = 64, int propagations = 1024, int threads = 1, double tolerance = 1e-6,
 				   std::set<int> local_agents = {},
 				   LocalNLPSolver local_solver = LocalNLPSolver::kProxQPLM, bool per_coupling = false,
-				   bool dependency_couplings = true);
+				   bool dependency_couplings = true, int orientation_samples = 64, int orientation_batches = 8);
 
 	InitialGuess Initialize(const InitializationRequest& request) const override;
 
@@ -95,6 +102,8 @@ public:
 	LocalNLPSolver local_solver() const { return _local_solver; }
 	bool per_coupling() const { return _per_coupling; }
 	bool dependency_couplings() const { return _dependency_couplings; }
+	int orientation_samples() const { return _orientation_samples; }
+	int orientation_batches() const { return _orientation_batches; }
 
 private:
 	std::map<int, std::shared_ptr<IkSolver>> _ik_solvers;
@@ -106,4 +115,5 @@ private:
 	LocalNLPSolver _local_solver;
 	bool _per_coupling;
 	bool _dependency_couplings;
+	int _orientation_samples, _orientation_batches;
 };

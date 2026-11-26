@@ -697,14 +697,17 @@ void init_submodule_goc_mpc(py::module_& m) {
                 goc_mpc, "PropagationOracle")
                 // ik_solvers per agent id; threads > 1 needs C++ IK solvers and checker.
                 // local_agents: the agents solved by a local NLP (local_solver) when no
-                // full link pose is known for IK.
+                // full link pose is known for IK. orientation_samples/_batches: the
+                // rotations sampled per batch, and the batches, for a link whose
+                // position is known and rotation only constrained.
                 .def(py::init<std::map<int, std::shared_ptr<IkSolver>>, std::shared_ptr<CollisionChecker>, int, int,
-                              int, int, double, std::set<int>, LocalNLPSolver, bool, bool>(),
+                              int, int, double, std::set<int>, LocalNLPSolver, bool, bool, int, int>(),
                      py::arg("ik_solvers"), py::arg("collision_checker") = nullptr, py::arg("max_assignments") = 64,
                      py::arg("samples") = 64, py::arg("propagations") = 1024, py::arg("threads") = 1,
                      py::arg("tolerance") = 1e-6, py::arg("local_agents") = std::set<int>{},
                      py::arg("local_solver") = LocalNLPSolver::kProxQPLM, py::arg("per_coupling") = false,
-                     py::arg("dependency_couplings") = true,
+                     py::arg("dependency_couplings") = true, py::arg("orientation_samples") = 64,
+                     py::arg("orientation_batches") = 8,
                      py::keep_alive<1, 2>(),
                      py::keep_alive<1, 3>())
                 .def_property_readonly("ik_solvers", &PropagationOracle::ik_solvers)
@@ -717,6 +720,8 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_property_readonly("local_solver", &PropagationOracle::local_solver)
                 .def_property_readonly("per_coupling", &PropagationOracle::per_coupling)
                 .def_property_readonly("dependency_couplings", &PropagationOracle::dependency_couplings)
+                .def_property_readonly("orientation_samples", &PropagationOracle::orientation_samples)
+                .def_property_readonly("orientation_batches", &PropagationOracle::orientation_batches)
                 .def_property_readonly("tolerance", &PropagationOracle::tolerance);
         py::class_<UrDhParameters>(goc_mpc, "UrDhParameters")
                 .def(py::init([](double d1, double a2, double a3, double d4, double d5, double d6) {

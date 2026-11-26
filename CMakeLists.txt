@@ -104,6 +104,7 @@ pybind11_add_module(_ext MODULE
     "src/ext/goc_mpc/oracles/collision_checker.cpp"
     "src/ext/goc_mpc/oracles/propagation_oracle.cpp"
     "src/ext/goc_mpc/oracles/route_instance.cpp"
+    "src/ext/goc_mpc/oracles/rotation_set_sampler.cpp"
     "src/ext/goc_mpc/oracles/route_solver.cpp"
     "src/ext/goc_mpc/oracles/ur_analytic_ik.cpp"
     "src/ext/goc_mpc/oracles/variable_couplings.cpp"
