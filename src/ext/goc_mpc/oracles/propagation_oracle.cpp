@@ -39,6 +39,9 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr double kInf = std::numeric_limits<double>::infinity();
 // GCSWaypointMPC's band on a static hold's endpoint rows.
 constexpr double kHoldBand = 1e-3;
+// A link cell may differ from its agent's FK at the configuration by this
+// much (IK and FK agree to ~1e-9; a solve's tolerance is tighter still).
+constexpr double kLinkFkTol = 1e-4;
 
 // (global assignable variable id, agent).
 using Pair = std::pair<int, int>;
@@ -2103,6 +2106,42 @@ private:
 			if (violated(r, check.equality, std::sqrt(tol))) {
 				out.violation += std::abs(r);
 				out.violations.push_back(fmt::format("{} (nonlinear): residual {:.3g}", *check.where, r));
+			}
+		}
+		// Every link pose the constraints read against its agent's FK at the
+		// agent's configuration: a propagated link cell that no IK or local
+		// solve reconciled with the configuration is a violation, not a guess.
+		for (int sg = 0; sg < m.n_V; ++sg) {
+			for (int j : m.visits[sg]) {
+				const auto lit = m.links.find({sg, j});
+				if (lit == m.links.end() || !BlockKnown(sg, j)) continue;
+				Environment env;
+				for (int k = 0; k < m.agent_ph[j].size(); ++k)
+					env.insert(m.agent_ph[j](k), values[m.Find(Cell::kConfig, sg, j, k)].v);
+				for (const std::string& link : lit->second) {
+					const auto fk = m.g.robot_symbolic_fk.find({j, link});
+					if (fk == m.g.robot_symbolic_fk.end()) continue;
+					double worst = 0.0;
+					int worst_k = -1;
+					for (int k = 0; k < m.LinkWidth(); ++k) {
+						const int id = m.Find(Cell::kLink, sg, j, k, link);
+						if (id < 0 || !values[id].known) continue;
+						const auto& part = k < m.wd ? fk->second.position : fk->second.rotation;
+						const int kk = k < m.wd ? k : k - m.wd;
+						if (kk >= part.size()) continue;
+						const double r = std::abs(values[id].v - part(kk).Evaluate(env));
+						if (r > worst) {
+							worst = r;
+							worst_k = k;
+						}
+					}
+					if (worst > kLinkFkTol) {
+						out.violation += worst;
+						out.violations.push_back(fmt::format(
+							"{} is {:.4g} off its agent's FK at the configuration",
+							m.Name(m.Find(Cell::kLink, sg, j, worst_k, link)), worst));
+					}
+				}
 			}
 		}
 		// Every visiting agent against the environment and the agents before it.
