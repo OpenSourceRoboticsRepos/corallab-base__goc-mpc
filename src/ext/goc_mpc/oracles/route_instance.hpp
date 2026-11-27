@@ -33,6 +33,10 @@ struct RouteSolverOptions {
 	// instances.
 	bool deterministic = false;
 	int seed = 0;
+	// Keep the previous solution's routing (SolveRoutes' `previous`): every
+	// group's option and every agent's route are fixed to it, leaving only
+	// the times; the solve fails when it doesn't apply in full. CP-SAT only.
+	bool fix_to_start = false;
 };
 
 // A condition over the routing's choices, which gates an ordering.

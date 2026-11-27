@@ -39,7 +39,19 @@ VRPWaypointMPC::VRPWaypointMPC(GraphOfConstraints& graph, std::vector<CubicConfi
 }
 
 bool VRPWaypointMPC::Solve(const std::vector<int>& remaining_vertices, const Eigen::VectorXd& x0) {
+	return SolveImpl(remaining_vertices, x0, false);
+}
+
+bool VRPWaypointMPC::SolveKeepingRoute(const std::vector<int>& remaining_vertices, const Eigen::VectorXd& x0) {
+	if (!_route_solution || !_route_solution->success) return false;
+	return SolveImpl(remaining_vertices, x0, true);
+}
+
+bool VRPWaypointMPC::SolveImpl(const std::vector<int>& remaining_vertices, const Eigen::VectorXd& x0,
+			       bool keep_route) {
 	BeginSolve(remaining_vertices, x0);
+	RouteSolverOptions route_solver = _route_solver;
+	route_solver.fix_to_start = keep_route;
 	GraphOfConstraints& g = *_graph;
 
 	ArcCost arc_cost = DistanceArcCost(_objective == WaypointObjective::kMinMaxL1 ||
@@ -72,6 +84,15 @@ bool VRPWaypointMPC::Solve(const std::vector<int>& remaining_vertices, const Eig
 			if (remains(n)) live.push_back(n);
 		if (live.size() >= 2) groups.push_back(std::move(live));
 	}
+	// The routes start at x0; under a travel-time objective each agent's
+	// start is priced clamped into its model's domain, which an agent moving
+	// between nodes can leave (the nodes' configurations must lie in it).
+	Eigen::VectorXd x_depot = x0;
+	for (size_t j = 0; j < _travel_time_models.size(); ++j) {
+		const ArcTravelTimeModel& model = *_travel_time_models[j];
+		auto q = x_depot.segment(g.agent_col_offset(static_cast<int>(j)), model.dim());
+		q = q.cwiseMax(model.lower).cwiseMin(model.upper);
+	}
 	std::vector<size_t> choice(groups.size(), 0);
 	std::vector<int> active;
 	std::optional<InitialGuess> guess;
@@ -92,7 +113,7 @@ bool VRPWaypointMPC::Solve(const std::vector<int>& remaining_vertices, const Eig
 		request.previous_assignments = _var_assignments;
 		request.previous = _initial_guess ? &*_initial_guess : nullptr;
 		guess = _initialization_oracle->Initialize(request);
-		routes = SolveRoutes(g, *guess, x0, arc_cost, IsMinMax(_objective), _length_weight, _route_solver,
+		routes = SolveRoutes(g, *guess, x_depot, arc_cost, IsMinMax(_objective), _length_weight, route_solver,
 				     _route_solution && _route_solution->success ? &*_route_solution : nullptr);
 		if (routes.success) break;
 
@@ -102,6 +123,10 @@ bool VRPWaypointMPC::Solve(const std::vector<int>& remaining_vertices, const Eig
 			choice[k] = 0;
 		}
 		if (k < 0) break;  // every choice tried
+	}
+	if (keep_route && !routes.success) {
+		_last_solve_time = _timer.Tick();
+		return false;
 	}
 	_initial_guess = std::move(guess);
 	_route_solution = routes;

@@ -48,10 +48,19 @@ struct VRPWaypointMPC : public GraphWaypointMPC {
 		       double length_weight = 0.0, RouteSolverOptions route_solver = {});
 
 	bool Solve(const std::vector<int>& remaining_vertices, const Eigen::VectorXd& x0) override;
+	// As Solve, with the last successful solve's routing kept (its
+	// assignment, each agent's order through the nodes still remaining): the
+	// oracle re-solves the configurations, and the routing only its times.
+	// Returns false, keeping the last solve's state, when that routing no
+	// longer applies or its assignment has no feasible guess.
+	bool SolveKeepingRoute(const std::vector<int>& remaining_vertices, const Eigen::VectorXd& x0);
 
 	const std::vector<std::vector<int>>& view_routes() const { return _routes; }
 	// The last solve's oracle guess and routing solution (null before any).
 	const InitialGuess* view_initial_guess() const { return _initial_guess ? &*_initial_guess : nullptr; }
 	const RouteSolution* view_route_solution() const { return _route_solution ? &*_route_solution : nullptr; }
 	const std::vector<int>& view_excluded_nodes() const { return _excluded_nodes; }
+
+    private:
+	bool SolveImpl(const std::vector<int>& remaining_vertices, const Eigen::VectorXd& x0, bool keep_route);
 };

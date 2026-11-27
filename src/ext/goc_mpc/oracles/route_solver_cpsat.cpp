@@ -197,21 +197,26 @@ RouteInstanceSolution SolveRouteInstanceCpSat(const RouteInstance& in, const Rou
 
 	// Hints from `start`.
 	int hinted_routes = 0;
+	// A hint, or with fix_to_start a constraint.
+	auto fix = [&](const sat::BoolVar& lit, bool value) {
+		if (options.fix_to_start) m.AddBoolAnd({value ? lit : lit.Not()});
+		else m.AddHint(lit, value);
+	};
 	if (start != nullptr) {
 		for (int option : start->options)
 			if (option >= 0)
 				for (int f = 0; f < F; ++f)
-					if (in.option_group[f] == in.option_group[option]) m.AddHint(b.s[f], f == option);
+					if (in.option_group[f] == in.option_group[option]) fix(b.s[f], f == option);
 		for (int j = 0; j < n_A && j < static_cast<int>(start->routes.size()); ++j) {
 			const std::vector<int>& seq = start->routes[j];
 			if (seq.empty()) continue;
 			std::set<std::pair<int, int>> used;
 			for (size_t i = 0; i + 1 < seq.size(); ++i) used.insert({seq[i], seq[i + 1]});
 			for (size_t k = 0; k < in.arcs[j].size(); ++k)
-				m.AddHint(z[j][k], used.contains({in.arcs[j][k].a, in.arcs[j][k].b}));
+				fix(z[j][k], used.contains({in.arcs[j][k].a, in.arcs[j][k].b}));
 			++hinted_routes;
 		}
-		out.log.push_back("hints: every group's option, " + std::to_string(hinted_routes) + " of " +
+		out.log.push_back(std::string(options.fix_to_start ? "fixed" : "hints") + ": every group's option, " + std::to_string(hinted_routes) + " of " +
 				   std::to_string(n_A) + " agents' routes");
 	}
 

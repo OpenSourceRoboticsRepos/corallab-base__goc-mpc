@@ -353,6 +353,18 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 
 	std::optional<RouteStart> start;
 	if (previous != nullptr && previous->success) start = StartFrom(*previous, in, choices, subgraph, out.log);
+	if (options.fix_to_start) {
+		if (options.backend != RouteBackend::kCpSat)
+			throw std::invalid_argument("SolveRoutes: fix_to_start needs the CP-SAT backend");
+		const bool applies = start && std::all_of(start->routes.begin(), start->routes.end(),
+							  [](const std::vector<int>& r) { return !r.empty(); });
+		if (!applies) {
+			out.log.push_back("fix_to_start: the previous routing doesn't apply in full");
+			out.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			return out;
+		}
+	}
+
 
 	// The solve: the chosen options, each agent's route, each routing index's time.
 	std::vector<int> chosen;

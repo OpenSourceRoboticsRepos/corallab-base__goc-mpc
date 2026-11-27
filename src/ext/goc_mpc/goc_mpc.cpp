@@ -566,7 +566,8 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_readwrite("time_limit", &RouteSolverOptions::time_limit)
                 .def_readwrite("workers", &RouteSolverOptions::workers)
                 .def_readwrite("deterministic", &RouteSolverOptions::deterministic)
-                .def_readwrite("seed", &RouteSolverOptions::seed);
+                .def_readwrite("seed", &RouteSolverOptions::seed)
+                .def_readwrite("fix_to_start", &RouteSolverOptions::fix_to_start);
         py::class_<RouteSolution>(goc_mpc, "RouteSolution")
                 .def(py::init<>())
                 .def_readonly("success", &RouteSolution::success)
@@ -818,7 +819,10 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def("view_route_solution", &VRPWaypointMPC::view_route_solution,
                      py::return_value_policy::reference_internal)
                 // Remaining alternative nodes the last successful solve dropped.
-                .def("view_excluded_nodes", &VRPWaypointMPC::view_excluded_nodes);
+                .def("view_excluded_nodes", &VRPWaypointMPC::view_excluded_nodes)
+                // As solve, keeping the last successful solve's routing (False: it no longer applies).
+                .def("solve_keeping_route", &VRPWaypointMPC::SolveKeepingRoute, py::arg("remaining_vertices"),
+                     py::arg("x0"));
 
         py::class_<LocalSolveRecord>(goc_mpc, "LocalSolveRecord")
                 .def_readonly("success", &LocalSolveRecord::success)
