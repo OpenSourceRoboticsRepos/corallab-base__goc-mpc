@@ -36,6 +36,13 @@ when it is installed and supports the field (one loaded from a TD-NTFields
 checkpoint), and otherwise, with a warning, on `ntfields.plan.mppi` one
 segment at a time.
 
+With `path_reuse_tolerance` set, planned segments are cached per (agent,
+goal node) and reused by later solves: a segment between two nodes when both
+endpoints are where they were (within `path_endpoint_tolerance`), and an
+agent's first segment, from its current position, when that position lies
+within `path_reuse_tolerance` of the cached path to the same goal: the path
+from its nearest point on, starting at the current position.
+
 `ntfields` and `fast_ntfields` are optional dependencies (the `ntfields` and
 `fast-ntfields` extras), imported only when some agent has a field.
 """
@@ -237,6 +244,28 @@ def _subdivide(path, spacing, spec):
     return np.asarray(rows)
 
 
+def _wrapped(d, torus):
+    """`d` with its `torus` columns wrapped into [-pi, pi)."""
+    d = np.array(d, dtype=float)
+    d[..., torus] = (d[..., torus] + np.pi) % (2.0 * np.pi) - np.pi
+    return d
+
+
+def _remainder_from(path, q, torus):
+    """(distance, rest): the distance from `q` to the polyline `path` (wrapped
+    differences on `torus` columns), and the path from its point nearest `q`
+    on, with that point replaced by `q`."""
+    best, best_k = np.inf, 0
+    for k in range(len(path) - 1):
+        d, w = _wrapped(path[k + 1] - path[k], torus), _wrapped(q - path[k], torus)
+        dd = float(d @ d)
+        t = 0.0 if dd == 0.0 else min(1.0, max(0.0, float(w @ d) / dd))
+        dist = float(np.linalg.norm(w - t * d))
+        if dist < best:
+            best, best_k = dist, k
+    return best, np.concatenate([q[None], path[best_k + 1:]], axis=0)
+
+
 def _torus_columns(spec) -> np.ndarray:
     """Boolean mask over an agent's ambient columns: True on Torus blocks."""
     return np.concatenate([np.full(b.size, b.type == BlockType.Torus) for b in spec]).astype(bool)
@@ -367,6 +396,13 @@ class TracedTimingMPC:
             # its segment planner or field); the later ones are straight
             # segments between their waypoints. None plans them all.
             planned_segments: int | None = None,
+            # Reuse planned segments across solves (see the module
+            # docstring): an agent within this distance of its cached path
+            # to its next node keeps that path. None plans every solve anew.
+            path_reuse_tolerance: float | None = None,
+            # How far a cached segment's endpoints may have moved and still
+            # be reused.
+            path_endpoint_tolerance: float = 1e-4,
     ):
         if len(fields) != graph.num_agents:
             raise ValueError(f"fields has {len(fields)} entries for {graph.num_agents} agents")
@@ -389,6 +425,18 @@ class TracedTimingMPC:
         if planned_segments is not None and planned_segments < 0:
             raise ValueError(f"planned_segments must be >= 0 or None, got {planned_segments}")
         self.planned_segments = planned_segments
+        self.path_reuse_tolerance = path_reuse_tolerance
+        self.path_endpoint_tolerance = path_endpoint_tolerance
+        # (agent, goal node) -> (start node or None, start row, goal row, path).
+        self._path_cache = {}
+        #: Cross-agent precedence rows added to every solve, on its dense
+        #: knots: (agent_i, depth_i, agent_j, depth_j), agent i's knot at
+        #: depth_i (0: its first knot after the current state) no later than
+        #: agent j's at depth_j. For coordinating agents in time.
+        self.extra_interactions = []
+        #: Segments the last `solve` planned and reused from the cache.
+        self.last_planned_segments = 0
+        self.last_reused_segments = 0
 
         cost_args = (time_cost, time_cost2, acceleration_cost, energy_cost,
                      arclength_cost, max_vel, max_acc, max_jerk)
@@ -445,6 +493,9 @@ class TracedTimingMPC:
         instead; an agent with neither gets the straight segment."""
         segments = [(agent, np.asarray(start, dtype=float), np.asarray(goal, dtype=float))
                     for agent, start, goal in segments]
+        # Indices into `segments` whose planner reported no path (a segment
+        # planner's `last_failed` flags).
+        self._failed_segments = set()
         traced = [None] * len(segments)
         groups = {}
         by_planner = {}
@@ -465,6 +516,11 @@ class TracedTimingMPC:
                 leads = plan.plan_batch(pairs)
             else:
                 leads = [plan(start, goal) for start, goal in pairs]
+            failed = list(getattr(plan, "last_failed", None) or [False] * len(ks))
+            for k, bad in zip(ks, failed):
+                if bad:
+                    self._failed_segments.add(k)
+                    self.last_failed_segments += 1
             for k, lead in zip(ks, leads):
                 _agent, start, goal = segments[k]
                 lead = np.array(lead, dtype=float)
@@ -581,6 +637,7 @@ class TracedTimingMPC:
 
         agent_segments = []
         agent_offsets = self.graph.agent_col_offsets
+        self.last_planned_segments = self.last_reused_segments = 0
         for i in range(self.graph.num_agents):
             lo, hi = agent_offsets[i], agent_offsets[i + 1]
             x0_i = np.asarray(x0[lo:hi])
@@ -597,25 +654,53 @@ class TracedTimingMPC:
                 ])
             agent_segments.append(self._agent_segments(x0_i, wps_i) if len(node_ids_i) else [])
 
-        # The first `planned_segments` of each agent's segments are planned;
-        # the rest stay straight between their waypoints.
-        n_planned = [len(segments) if self.planned_segments is None else min(len(segments), self.planned_segments)
-                     for segments in agent_segments]
-        planned = self.plan_segments([(i, start, goal)
-                                      for i, segments in enumerate(agent_segments)
-                                      for start, goal in segments[:n_planned[i]]])
+        # The first `planned_segments` of each agent's segments are planned
+        # (or taken from the cache); the rest stay straight between their
+        # waypoints, unless cached.
         traced = []
+        to_plan = []
+        #: Per segment of the last solve: agent, goal node, its source
+        #: ("planned", "reused", "straight" or "failed") and its path.
+        self.last_traced = []
+        sources = []
         for i, segments in enumerate(agent_segments):
-            traced += planned[:n_planned[i]]
-            planned = planned[n_planned[i]:]
-            traced += [np.stack([np.asarray(start, dtype=float), np.asarray(goal, dtype=float)])
-                       for start, goal in segments[n_planned[i]:]]
+            n_planned = len(segments) if self.planned_segments is None else min(len(segments), self.planned_segments)
+            for k, (start, goal) in enumerate(segments):
+                start_node = None if k == 0 else int(agent_nodes[i][k - 1])
+                cached = self._cached_segment(i, start_node, int(agent_nodes[i][k]), start, goal)
+                if cached is not None:
+                    self.last_reused_segments += 1
+                    traced.append(cached)
+                    sources.append((i, int(agent_nodes[i][k]), "reused"))
+                elif k < n_planned:
+                    to_plan.append((len(traced), i, start_node, int(agent_nodes[i][k]), start, goal))
+                    traced.append(None)
+                    sources.append((i, int(agent_nodes[i][k]), "planned"))
+                else:
+                    traced.append(np.stack([np.asarray(start, dtype=float), np.asarray(goal, dtype=float)]))
+                    sources.append((i, int(agent_nodes[i][k]), "straight"))
+        planned = self.plan_segments([(i, start, goal) for _, i, _, _, start, goal in to_plan])
+        self.last_planned_segments = len(to_plan)
+        #: (agent, goal node) of the last solve's segments planned without reaching a path.
+        self.last_failed_arcs = []
+        for k, ((at, i, start_node, goal_node, start, goal), path) in enumerate(zip(to_plan, planned)):
+            traced[at] = path
+            if k in self._failed_segments:
+                self.last_failed_arcs.append((i, goal_node))
+                sources[at] = (i, goal_node, "failed")
+                continue  # never cache a failed plan
+            if self.path_reuse_tolerance is not None:
+                self._path_cache[(i, goal_node)] = (start_node, np.array(start, dtype=float),
+                                                    np.array(goal, dtype=float), np.asarray(path, dtype=float))
+        self.last_traced = [dict(agent=i, goal_node=g, source=src, path=np.asarray(p, dtype=float))
+                            for (i, g, src), p in zip(sources, traced)]
         agent_dense_wps = []
         agent_dense_node_ids = []
         for i, segments in enumerate(agent_segments):
             traced_i, traced = traced[:len(segments)], traced[len(segments):]
+            n_planned = len(segments) if self.planned_segments is None else min(len(segments), self.planned_segments)
             dense_wps, dense_ids = self._agent_dense_wps_and_ids(i, agent_nodes[i], segments, traced_i,
-                                                                 planned=n_planned[i])
+                                                                 planned=n_planned)
             agent_dense_wps.append(dense_wps)
             agent_dense_node_ids.append(dense_ids)
 
@@ -626,6 +711,12 @@ class TracedTimingMPC:
         # timing (see GraphOfConstraints.reindex_agent_interactions).
         agent_interactions = GraphOfConstraints.reindex_agent_interactions(
             agent_interactions, agent_dense_node_ids)
+        if self.extra_interactions:
+            from ._ext.goc_mpc import AgentInteraction
+
+            agent_interactions = list(agent_interactions) + [
+                AgentInteraction(i, di, j, dj, -1, -1, AgentInteraction.Type.LESS_THAN)
+                for i, di, j, dj in self.extra_interactions]
 
         # var_assignments is forwarded (not just used above for
         # get_agent_paths) so fill_cubic_splines' per-node knot mask can
@@ -636,6 +727,39 @@ class TracedTimingMPC:
             x0, v0, agent_dense_wps, agent_dense_node_ids, agent_interactions,
             var_assignments)
         return success
+
+    def _cached_segment(self, agent, start_node, goal_node, start, goal):
+        """The cached path for this segment, if it still applies (see the
+        module docstring), else None."""
+        if self.path_reuse_tolerance is None:
+            return None
+        entry = self._path_cache.get((agent, goal_node))
+        if entry is None:
+            return None
+        cached_start_node, cached_start, cached_goal, path = entry
+        spec = self.graph._robot_specs[agent]
+        if _edge_length(cached_goal, np.asarray(goal, dtype=float), spec) > self.path_endpoint_tolerance:
+            return None
+        if start_node is not None:
+            if (cached_start_node != start_node
+                    or _edge_length(cached_start, np.asarray(start, dtype=float), spec) > self.path_endpoint_tolerance):
+                return None
+            return path
+        distance, rest = _remainder_from(path, np.asarray(start, dtype=float), self._torus[agent])
+        return rest if distance <= self.path_reuse_tolerance else None
+
+    def clear_path_cache(self):
+        self._path_cache.clear()
+
+    def seed_path_cache(self, traced):
+        """Fills the path cache from `traced` (a solve's `last_traced`, in
+        order): a later solve between the same endpoints reuses these paths."""
+        previous = {}
+        for t in traced:
+            path = np.asarray(t["path"], dtype=float)
+            agent, goal = int(t["agent"]), int(t["goal_node"])
+            self._path_cache[(agent, goal)] = (previous.get(agent), path[0].copy(), path[-1].copy(), path)
+            previous[agent] = goal
 
     # GraphTimingMPC-compatible duck-typed surface -- delegates straight to
     # self._timing, which holds both solve() and solve_dense()'s state.
