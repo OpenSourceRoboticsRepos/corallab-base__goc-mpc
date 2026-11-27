@@ -1,6 +1,9 @@
 #include "collision_checker.hpp"
 
 #include <Eigen/Geometry>
+
+#include <limits>
+#include <stdexcept>
 #include <fmt/format.h>
 
 #include "../graph_of_constraints.hpp"
@@ -18,6 +21,11 @@ std::array<float, 3> F3(const Eigen::Vector3d& v) {
 }
 
 }  // namespace
+
+Eigen::MatrixXd CollisionChecker::AgentGaps(const GraphOfConstraints&, int, const std::vector<Eigen::VectorXd>&, int,
+					    const std::vector<Eigen::VectorXd>&) const {
+	throw std::logic_error("CollisionChecker: this checker has no AgentGaps");
+}
 
 VampCollisionChecker::VampCollisionChecker(const ObstacleSet& obstacles, double inflation,
 					   std::map<int, std::string> robots, bool explain)
@@ -221,4 +229,23 @@ std::vector<CollisionResult> VampCollisionChecker::CheckBatch(const GraphOfConst
 						     ball >= 0 ? other_name(ball) : names[i])};
 	}
 	return results;
+}
+
+Eigen::MatrixXd VampCollisionChecker::AgentGaps(const GraphOfConstraints& graph, int agent,
+						const std::vector<Eigen::VectorXd>& configurations, int other,
+						const std::vector<Eigen::VectorXd>& other_configurations) const {
+	std::vector<std::vector<Sphere>> theirs;
+	for (const Eigen::VectorXd& q : other_configurations) theirs.push_back(Spheres(graph, other, q));
+	Eigen::MatrixXd gaps(configurations.size(), other_configurations.size());
+	for (size_t c = 0; c < configurations.size(); ++c) {
+		const std::vector<Sphere> mine = Spheres(graph, agent, configurations[c]);
+		for (size_t o = 0; o < theirs.size(); ++o) {
+			double gap = std::numeric_limits<double>::infinity();
+			for (const Sphere& s : mine)
+				for (const Sphere& t : theirs[o])
+					gap = std::min(gap, (s.center - t.center).norm() - s.radius - t.radius - 2 * _inflation);
+			gaps(c, o) = gap;
+		}
+	}
+	return gaps;
 }

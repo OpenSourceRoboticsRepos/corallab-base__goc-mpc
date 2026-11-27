@@ -40,6 +40,13 @@ public:
 	virtual std::vector<CollisionResult> CheckBatch(const GraphOfConstraints& graph, int agent,
 							const std::vector<Eigen::VectorXd>& configurations,
 							const CollisionScene& scene) const = 0;
+
+	// Per (configuration of `agent`, configuration of `other`): the smallest
+	// gap between their collision spheres (negative: overlapping). Throws
+	// unless implemented.
+	virtual Eigen::MatrixXd AgentGaps(const GraphOfConstraints& graph, int agent,
+					  const std::vector<Eigen::VectorXd>& configurations, int other,
+					  const std::vector<Eigen::VectorXd>& other_configurations) const;
 };
 
 class VampEnvironment;
@@ -72,6 +79,10 @@ public:
 	std::vector<CollisionResult> CheckBatch(const GraphOfConstraints& graph, int agent,
 						const std::vector<Eigen::VectorXd>& configurations,
 						const CollisionScene& scene) const override;
+	// The spheres grown by `inflation`, as CheckBatch checks agents.
+	Eigen::MatrixXd AgentGaps(const GraphOfConstraints& graph, int agent,
+				  const std::vector<Eigen::VectorXd>& configurations, int other,
+				  const std::vector<Eigen::VectorXd>& other_configurations) const override;
 
 	double inflation() const { return _inflation; }
 	const std::map<int, std::string>& robots() const { return _robots; }
