@@ -26,8 +26,10 @@
 // every object's oracle state at each remaining node; an agent's row at a
 // node it doesn't visit is interpolated per block in time between its
 // neighbouring visits (holding after its last), as GCSWaypointMPC does.
-// Solve() returns false when the oracle finds no feasible assignment or the
-// routing fails.
+// With route_solver.occupancy_margin, the routing keeps conflicting node
+// configurations of different agents apart in time, checked by the oracle's
+// collision checker (a PropagationOracle's). Solve() returns false when the
+// oracle finds no feasible assignment or the routing fails.
 struct VRPWaypointMPC : public GraphWaypointMPC {
 	std::shared_ptr<InitializationOracle> _initialization_oracle;
 	// Per agent (travel-time objectives only).

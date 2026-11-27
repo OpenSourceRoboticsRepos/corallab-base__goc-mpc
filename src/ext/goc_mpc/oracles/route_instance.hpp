@@ -37,6 +37,19 @@ struct RouteSolverOptions {
 	// group's option and every agent's route are fixed to it, leaving only
 	// the times; the solve fails when it doesn't apply in full. CP-SAT only.
 	bool fix_to_start = false;
+	// Node occupancy (>= 0: on): two agents' configurations at different
+	// nodes whose collision spheres come closer than this (meters) occupy
+	// them at disjoint times; an agent occupies a node from its arrival
+	// through its dwell, and its last node until the end. SolveRoutes needs
+	// a collision checker for it; CP-SAT only.
+	double occupancy_margin = -1.0;
+	// Occupancy until the next arrival instead: an agent occupies a node
+	// (and its start, the depot, from 0) until it arrives at its next one,
+	// so the transit counts as still there; the later of two conflicting
+	// occupancies starts at least one min_step after the earlier ends.
+	// Executing the routes one motion at a time, in the order of their
+	// arrival times, then never waits on a conflict.
+	bool occupancy_until_next = false;
 };
 
 // A condition over the routing's choices, which gates an ordering.
@@ -65,6 +78,15 @@ struct RouteOrdering {
 	double separation = 0.0;
 	bool guarded = false;
 	RouteGuard guard;
+};
+
+// Agent a at routing index u and agent b at v occupy them at disjoint
+// times: [t(u), t(u) + dwell(u)] and [t(v), t(v) + dwell(v)], or with
+// occupancy_until_next each until its agent's next arrival; each through the
+// end when it is its agent's last stop. u = 0: a's start (the depot), which
+// then goes first.
+struct RouteConflict {
+	int a = 0, u = 0, b = 0, v = 0;
 };
 
 struct RouteInstance {
@@ -96,6 +118,8 @@ struct RouteInstance {
 	// Per agent: the arcs it may use.
 	std::vector<std::vector<RouteArc>> arcs;
 	std::vector<RouteOrdering> orderings;
+	std::vector<RouteConflict> conflicts;
+	bool occupancy_until_next = false;
 	// Guards that must not hold (an ordering into a node already done).
 	std::vector<RouteGuard> forbidden;
 	// Per row: the agents it may take (empty: any), or the agent it is
@@ -128,14 +152,21 @@ struct RouteInstanceSolution {
 	std::vector<std::vector<int>> routes;
 	// Per routing index, its time (the depot's 0, the sink's the makespan).
 	std::vector<double> times;
+	// Per conflict both agents visit: which goes first, as t(v) >= t(u) +
+	// dwell(u), or with occupancy_until_next t(v) >= t(u's next) + min_step
+	// (unguarded orderings).
+	std::vector<RouteOrdering> occupancy_orders;
+	// Per instance conflict: 1 when a's u went first, 0 when b's v did, -1
+	// when not both agents visit.
+	std::vector<int> occupancy_first;
 	std::vector<std::string> log;
 };
 
 // Each node as early as the routes and the orderings whose guard holds
 // allow: the longest path from the depot. `active[k]`: whether
-// instance.orderings[k] applies. Throws on a cycle.
+// instance.orderings[k] applies; `extra` apply too. Throws on a cycle.
 std::vector<double> EarliestTimes(const RouteInstance& instance, const std::vector<std::vector<int>>& routes,
-				  const std::vector<bool>& active);
+				  const std::vector<bool>& active, const std::vector<RouteOrdering>& extra = {});
 
 // Solves the instance with CP-SAT: a circuit per agent, its unvisited nodes
 // skipped, times as integers in min_step ticks. `start`: solution hints.

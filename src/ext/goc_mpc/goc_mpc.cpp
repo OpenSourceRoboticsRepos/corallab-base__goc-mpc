@@ -567,7 +567,16 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_readwrite("workers", &RouteSolverOptions::workers)
                 .def_readwrite("deterministic", &RouteSolverOptions::deterministic)
                 .def_readwrite("seed", &RouteSolverOptions::seed)
-                .def_readwrite("fix_to_start", &RouteSolverOptions::fix_to_start);
+                .def_readwrite("fix_to_start", &RouteSolverOptions::fix_to_start)
+                .def_readwrite("occupancy_margin", &RouteSolverOptions::occupancy_margin)
+                .def_readwrite("occupancy_until_next", &RouteSolverOptions::occupancy_until_next);
+        py::class_<OccupancyOrder>(goc_mpc, "OccupancyOrder")
+                .def_readonly("first_agent", &OccupancyOrder::first_agent)
+                .def_readonly("first_node", &OccupancyOrder::first_node)
+                .def_readonly("second_agent", &OccupancyOrder::second_agent)
+                .def_readonly("second_node", &OccupancyOrder::second_node)
+                .def_readonly("first_next_node", &OccupancyOrder::first_next_node)
+                .def_readonly("separation", &OccupancyOrder::separation);
         py::class_<RouteSolution>(goc_mpc, "RouteSolution")
                 .def(py::init<>())
                 .def_readonly("success", &RouteSolution::success)
@@ -583,6 +592,9 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_readonly("makespan", &RouteSolution::makespan)
                 .def_readonly("agent_costs", &RouteSolution::agent_costs)
                 .def_readonly("arcs", &RouteSolution::arcs)
+                .def_readonly("occupancy_conflicts", &RouteSolution::occupancy_conflicts)
+                .def_readonly("occupancy_orders", &RouteSolution::occupancy_orders)
+                .def_readonly("occupancy_check_time", &RouteSolution::occupancy_check_time)
                 .def_readonly("time", &RouteSolution::time)
                 .def_readonly("log", &RouteSolution::log);
         // The routing MILP over guess.feasible (see route_solver.hpp); x0 the current state.
@@ -811,6 +823,8 @@ void init_submodule_goc_mpc(py::module_& m) {
                      py::arg("initialization_oracle"), py::arg("objective") = WaypointObjective::kAvgL2,
                      py::arg("travel_time_models") = std::vector<std::shared_ptr<ArcTravelTimeModel>>{},
                      py::arg("length_weight") = 0.0, py::arg("route_solver") = RouteSolverOptions())
+                // The routing's options, for the next solves (a copy on read).
+                .def_readwrite("route_solver", &VRPWaypointMPC::_route_solver)
                 // Per agent: graph node ids visited, in order.
                 .def("view_routes", &VRPWaypointMPC::view_routes)
                 // The last solve's oracle guess and routing solution (None before any).

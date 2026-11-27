@@ -8,7 +8,7 @@ double RouteInstance::step(int a, int b, double length) const {
 }
 
 std::vector<double> EarliestTimes(const RouteInstance& instance, const std::vector<std::vector<int>>& routes,
-				  const std::vector<bool>& active) {
+				  const std::vector<bool>& active, const std::vector<RouteOrdering>& extra) {
 	const int n = instance.n_routing;
 	struct Edge {
 		int a, b;
@@ -32,6 +32,7 @@ std::vector<double> EarliestTimes(const RouteInstance& instance, const std::vect
 			const RouteOrdering& o = instance.orderings[k];
 			edges.push_back({o.u, o.v, o.separation});
 		}
+	for (const RouteOrdering& o : extra) edges.push_back({o.u, o.v, o.separation});
 	// Longest paths by relaxation; a path has at most n - 1 edges, so a
 	// change on the n-th pass means a positive cycle.
 	std::vector<double> t(n, 0.0);

@@ -6,6 +6,8 @@
 
 #include <fmt/format.h>
 
+#include "oracles/propagation_oracle.hpp"
+
 namespace {
 
 bool IsTravelTime(WaypointObjective o) {
@@ -93,6 +95,10 @@ bool VRPWaypointMPC::SolveImpl(const std::vector<int>& remaining_vertices, const
 		auto q = x_depot.segment(g.agent_col_offset(static_cast<int>(j)), model.dim());
 		q = q.cwiseMax(model.lower).cwiseMin(model.upper);
 	}
+	// Occupancy checks the oracle's own collision checker.
+	const CollisionChecker* checker = nullptr;
+	if (const auto* oracle = dynamic_cast<const PropagationOracle*>(_initialization_oracle.get()))
+		checker = oracle->collision_checker().get();
 	std::vector<size_t> choice(groups.size(), 0);
 	std::vector<int> active;
 	std::optional<InitialGuess> guess;
@@ -114,7 +120,7 @@ bool VRPWaypointMPC::SolveImpl(const std::vector<int>& remaining_vertices, const
 		request.previous = _initial_guess ? &*_initial_guess : nullptr;
 		guess = _initialization_oracle->Initialize(request);
 		routes = SolveRoutes(g, *guess, x_depot, arc_cost, IsMinMax(_objective), _length_weight, route_solver,
-				     _route_solution && _route_solution->success ? &*_route_solution : nullptr);
+				     _route_solution && _route_solution->success ? &*_route_solution : nullptr, checker);
 		if (routes.success) break;
 
 		int k = static_cast<int>(groups.size()) - 1;

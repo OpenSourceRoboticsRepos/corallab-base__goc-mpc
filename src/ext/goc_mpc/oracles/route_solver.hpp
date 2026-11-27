@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "collision_checker.hpp"
 #include "initialization_oracle.hpp"
 #include "route_instance.hpp"
 
@@ -41,6 +42,17 @@ struct GraphOfConstraints;
 // routes. The MILP (Drake's best available solver, Gurobi when licensed)
 // uses big-M time rows with same-agent path rows and per-agent makespan rows
 // as valid inequalities.
+// Agent first_agent leaves first_node (-1: its start) before second_agent
+// arrives at second_node: their configurations there conflict
+// (RouteSolverOptions::occupancy_margin). Leaving is its arrival plus the
+// node's dwell, or with occupancy_until_next its arrival at
+// first_next_node; second_node's arrival is at least `separation` later.
+struct OccupancyOrder {
+	int first_agent = -1, first_node = -1, second_agent = -1, second_node = -1;
+	int first_next_node = -1;
+	double separation = 0.0;
+};
+
 struct RouteSolution {
 	bool success = false;
 	std::string solver;
@@ -63,6 +75,12 @@ struct RouteSolution {
 	double objective = 0.0;
 	// Arcs in the routing (one priced cost each).
 	int arcs = 0;
+	// Occupancy: the conflicting (agent, node) pairs found, the order the
+	// solve chose for each pair both agents visit, and the seconds the
+	// clearance checks took.
+	int occupancy_conflicts = 0;
+	std::vector<OccupancyOrder> occupancy_orders;
+	double occupancy_check_time = 0.0;
 	double time = 0.0;
 	std::vector<std::string> log;
 };
@@ -77,7 +95,9 @@ ArcCost DistanceArcCost(bool l1 = false);
 // earlier solution, the start (CP-SAT hints, the MILP's MIP start) where it
 // still applies: per group, the option agreeing with its assignment, and per
 // agent, its route through the nodes still to visit when those are exactly
-// the nodes that option has it visit and every arc of it remains.
+// the nodes that option has it visit and every arc of it remains. checker:
+// the agents' clearances, for options.occupancy_margin.
 RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& guess, const Eigen::VectorXd& x0,
 			  const ArcCost& arc_cost = DistanceArcCost(), bool min_max = false, double length_weight = 0.0,
-			  const RouteSolverOptions& options = {}, const RouteSolution* previous = nullptr);
+			  const RouteSolverOptions& options = {}, const RouteSolution* previous = nullptr,
+			  const CollisionChecker* checker = nullptr);

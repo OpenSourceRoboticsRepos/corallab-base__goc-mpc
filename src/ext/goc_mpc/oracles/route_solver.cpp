@@ -172,7 +172,7 @@ void WriteInstance(const char* path, const RouteInstance& in) {
 
 RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& guess, const Eigen::VectorXd& x0,
 			  const ArcCost& arc_cost, bool min_max, double length_weight, const RouteSolverOptions& options,
-			  const RouteSolution* previous) {
+			  const RouteSolution* previous, const CollisionChecker* checker) {
 	const auto t0 = std::chrono::steady_clock::now();
 	if (x0.size() != graph.total_dim)
 		throw std::invalid_argument(fmt::format("SolveRoutes: x0 has {} entries, the graph's state {}", x0.size(),
@@ -342,6 +342,44 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		for (int ri = 1; ri < n_N; ++ri) in.horizon += costliest_in[ri] + in.dwell[ri];
 		for (const auto& [uv, delta] : graph.edge_to_min_tau_map) in.horizon += delta;
 	}
+	// Occupancy: every pair of agents' configurations at different nodes
+	// closer than the margin.
+	if (options.occupancy_margin >= 0.0) {
+		if (checker == nullptr) throw std::invalid_argument("SolveRoutes: occupancy needs a collision checker");
+		if (options.backend != RouteBackend::kCpSat)
+			throw std::invalid_argument("SolveRoutes: occupancy needs the CP-SAT backend");
+		const auto check0 = std::chrono::steady_clock::now();
+		std::vector<std::vector<int>> at(n_A);  // per agent: the routing indices it may visit
+		std::vector<std::vector<Eigen::VectorXd>> qs(n_A);
+		for (int j = 0; j < n_A; ++j)
+			for (int sg = 0; sg < n_V; ++sg)
+				if (q[sg][j].size() > 0) at[j].push_back(sg + 1), qs[j].push_back(q[sg][j]);
+		for (int a = 0; a < n_A; ++a)
+			for (int b = a + 1; b < n_A; ++b) {
+				if (qs[a].empty() || qs[b].empty()) continue;
+				const Eigen::MatrixXd gaps = checker->AgentGaps(graph, a, qs[a], b, qs[b]);
+				for (size_t i = 0; i < at[a].size(); ++i)
+					for (size_t k = 0; k < at[b].size(); ++k)
+						if (at[a][i] != at[b][k] && gaps(i, k) < options.occupancy_margin)
+							in.conflicts.push_back({a, at[a][i], b, at[b][k]});
+			}
+		// Until the next arrival, each start is occupied too: against the other agents' nodes.
+		if (options.occupancy_until_next)
+			for (int a = 0; a < n_A; ++a)
+				for (int b = 0; b < n_A; ++b) {
+					if (a == b || qs[b].empty()) continue;
+					const std::vector<Eigen::VectorXd> start = {
+						x0.segment(graph.agent_col_offset(a), graph.robot_ambient_dim(a))};
+					const Eigen::MatrixXd gaps = checker->AgentGaps(graph, a, start, b, qs[b]);
+					for (size_t k = 0; k < at[b].size(); ++k)
+						if (gaps(0, k) < options.occupancy_margin) in.conflicts.push_back({a, 0, b, at[b][k]});
+				}
+		in.occupancy_until_next = options.occupancy_until_next;
+		out.occupancy_conflicts = static_cast<int>(in.conflicts.size());
+		out.occupancy_check_time = std::chrono::duration<double>(std::chrono::steady_clock::now() - check0).count();
+		// Each conflict can delay a stop by the other's dwell.
+		for (const RouteConflict& c : in.conflicts) in.horizon += in.dwell[c.u] + in.dwell[c.v];
+	}
 	int n_arcs = 0;
 	for (const auto& mine : in.arcs) n_arcs += static_cast<int>(mine.size());
 	out.arcs = n_arcs;
@@ -365,7 +403,6 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		}
 	}
 
-
 	// The solve: the chosen options, each agent's route, each routing index's time.
 	std::vector<int> chosen;
 	std::vector<std::vector<int>> routes;
@@ -382,6 +419,20 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 			out.log.push_back(fmt::format("{}: {}", out.solver, status));
 			out.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 			return out;
+		}
+		for (size_t k = 0, n = 0; k < in.conflicts.size(); ++k) {
+			const RouteConflict& c = in.conflicts[k];
+			if (solution.occupancy_first[k] < 0) continue;
+			const RouteOrdering& o = solution.occupancy_orders[n++];
+			const bool a_first = solution.occupancy_first[k] == 1;
+			OccupancyOrder order;
+			order.first_agent = a_first ? c.a : c.b;
+			order.first_node = in.node_of[a_first ? c.u : c.v];
+			order.second_agent = a_first ? c.b : c.a;
+			order.second_node = in.node_of[a_first ? c.v : c.u];
+			order.first_next_node = options.occupancy_until_next ? in.node_of[o.u] : -1;
+			order.separation = o.separation;
+			out.occupancy_orders.push_back(order);
 		}
 		chosen = std::move(solution.chosen);
 		routes = std::move(solution.routes);
@@ -644,6 +695,10 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 				      out.solver, status, F, n_groups, out.arcs, fmt::join(named, ", "), out.cost, out.makespan,
 				      1e3 * std::chrono::duration<double>(built - t0).count(),
 				      1e3 * std::chrono::duration<double>(solved - built).count(), optimizer_ms));
+	if (options.occupancy_margin >= 0.0)
+		out.log.push_back(fmt::format("occupancy (margin {:.3f} m): {} conflicting pairs, {} ordered; checked in {:.1f} ms",
+					      options.occupancy_margin, out.occupancy_conflicts, out.occupancy_orders.size(),
+					      1e3 * out.occupancy_check_time));
 	out.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	return out;
 }
