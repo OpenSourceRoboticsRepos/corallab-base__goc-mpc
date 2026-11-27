@@ -383,7 +383,14 @@ struct SqpResult {
 	Eigen::VectorXd x;
 	int iterations = 0;
 	double trust_radius = 0.0;
+	// The trust region collapsed because the step QP kept failing: x is
+	// where the solve got stuck, not a solution.
+	bool qp_failed = false;
 };
+
+// A solve's result counts as a solution only within this total violation of
+// the interaction rows (s).
+constexpr double kSolutionViolationTol = 1e-3;
 
 // Reduced (velocity-eliminated) solve, for a layout with no velocity
 // constraints whose start `x` satisfies every interaction row. For fixed taus
@@ -447,7 +454,9 @@ SqpResult RunReducedNewton(const ProblemLayout& layout, double acceleration_cost
 			SolveTauQp(H, cur.g, tc, tc.b - tc.A * tau, tc.u - tc.C * tau, lo, hi);
 		if (!step) {
 			radius *= 0.25;
-			if (radius < kMinRelativeRadius) break;
+			if (radius < kMinRelativeRadius) {
+				return SqpResult{x, iter, radius, true};
+			}
 			continue;
 		}
 		const Eigen::VectorXd& d = *step;
@@ -611,6 +620,7 @@ SqpResult RunTrustRegionSqp(
 
 	double trust_radius = initial_trust_radius;
 	int iter = 0;
+	bool qp_failing = false;
 
 	for (; iter < max_iterations; ++iter) {
 		Eigen::VectorXd free_grad = grad;
@@ -692,8 +702,10 @@ SqpResult RunTrustRegionSqp(
 			// Retry from a cold init at a smaller trust region.
 			trust_radius *= 0.25;
 			st.initialized = false;
+			qp_failing = true;
 			continue;
 		}
+		qp_failing = false;
 
 		const Eigen::VectorXd& z = st.qp.results.x;
 		const Eigen::VectorXd dx = z.head(n_smooth);
@@ -757,7 +769,7 @@ SqpResult RunTrustRegionSqp(
 		// only trust_radius moved.
 	}
 
-	return SqpResult{x, iter, trust_radius};
+	return SqpResult{x, iter, trust_radius, qp_failing};
 }
 
 // Writes `layout`/`result` into the class's own per-agent buffers, given
@@ -837,6 +849,24 @@ void StoreResult(
 
 }  // namespace
 
+// Whether `result` is a solution: its step QPs didn't fail it and it keeps
+// the interaction rows; otherwise says why on stdout (the result is still
+// stored, for inspection).
+static bool SolveSucceeded(const ProblemLayout& layout, const SqpResult& result) {
+	if (result.qp_failed) {
+		std::cout << "GraphTimingMPC: the step QP kept failing; the trust region collapsed after "
+			  << result.iterations << " iterations (no solution)" << std::endl;
+		return false;
+	}
+	const double violation = TotalInteractionViolation(result.x, layout);
+	if (violation > kSolutionViolationTol) {
+		std::cout << "GraphTimingMPC: the solve ends violating its timing constraints by " << violation
+			  << " s in total (no solution)" << std::endl;
+		return false;
+	}
+	return true;
+}
+
 bool GraphTimingMPC::solve(
 		const Eigen::VectorXd& x0,
 		const Eigen::VectorXd& v0,
@@ -893,7 +923,7 @@ bool GraphTimingMPC::solve(
 	StoreResult(*_graph, layout, result, *_splines,
 		    &_vs_list, &_time_deltas_list, &_agent_spline_length_map, _agent_nodes_list,
 		    &_agent_dwells_list);
-	return true;
+	return SolveSucceeded(layout, result);
 }
 
 bool GraphTimingMPC::solve_dense(
@@ -957,7 +987,7 @@ bool GraphTimingMPC::solve_dense(
 	StoreResult(*_graph, layout, result, *_splines,
 		    &_vs_list, &_time_deltas_list, &_agent_spline_length_map, _agent_nodes_list,
 		    &_agent_dwells_list);
-	return true;
+	return SolveSucceeded(layout, result);
 }
 
 int GraphTimingMPC::get_agent_spline_length(int agent) const {
