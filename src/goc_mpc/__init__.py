@@ -11,6 +11,7 @@ import pydrake.symbolic  # noqa: F401
 from .goc_mpc import (
     GraphOfConstraints,
     GraphOfConstraintsMPC,
+    ReplanPolicy,
     WaypointSolver,
     WaypointObjective,
     GraphWaypointMPC,

@@ -1,3 +1,4 @@
+import dataclasses
 import logging
 import pickle
 import time
@@ -177,6 +178,26 @@ def agent_workspace_tracks(graph, rows: np.ndarray, agent_id: int,
     return tracks
 
 
+@dataclasses.dataclass
+class ReplanPolicy:
+    """Which layers `GraphOfConstraintsMPC.step` re-solves, by how far the
+    state has moved from the current plan's prediction: each agent from its
+    spline at this time, each resting object from where it last came to rest
+    (objects being carried are checked by their holds). Below the small
+    deviations, the waypoints and routing are kept (tier 0); from them, the
+    oracle re-solves the configurations under the kept routing (tier 1);
+    from the large ones, or after a backtrack, or when the kept routing no
+    longer applies, the routing re-solves too (tier 2). The timing re-solves
+    every cycle."""
+
+    #: Agent deviation (ambient units, wrapped on Torus blocks).
+    small_deviation: float = 0.05
+    large_deviation: float = 0.5
+    #: Resting object deviation (workspace units).
+    small_object_deviation: float = 0.02
+    large_object_deviation: float = 0.1
+
+
 class GraphOfConstraintsMPC():
 
     def __init__(
@@ -280,6 +301,24 @@ class GraphOfConstraintsMPC():
             short_path_mpc=None,
             # misc. options
             solve_for_waypoints_once: bool = False,
+            # Re-solve the waypoint layer by how far the state moved from the
+            # plan (see ReplanPolicy; needs a VRPWaypointMPC). None
+            # re-solves it every cycle (or once, solve_for_waypoints_once).
+            replan: ReplanPolicy | None = None,
+            # A refiner run on each cycle's splines right after the timing
+            # fit, in place of one built from `collision_refinement`: any
+            # object with `refine(timing_mpc, splines, x, x_dot) -> report`
+            # that refines `splines` in place. One that also has
+            # `advance(splines, x, x_dot, elapsed, remaining) -> report |
+            # None` keeps its last refined plan: under `replan`, a cycle whose
+            # waypoints and routing stand (tier 0) continues that plan
+            # `elapsed` s on in place of the timing solve, unless it declines
+            # (None: e.g. the plan went by a node still remaining).
+            collision_refiner=None,
+            # Return the (refined) splines sampled every
+            # short_path_time_per_step for short_path_length steps, in place
+            # of the short-path solve's horizon.
+            track_splines: bool = False,
             linear_interpolation: bool = False,
             # Runtime drift check for add_hold/add_assignable_hold spans (see
             # _hold_violated): how far (per-axis, same units as x) a held
@@ -407,6 +446,17 @@ class GraphOfConstraintsMPC():
         # configuration
         self.phi_tolerance = phi_tolerance
         self.solve_for_waypoints_once = solve_for_waypoints_once
+        if replan is not None and solve_for_waypoints_once:
+            raise ValueError("replan and solve_for_waypoints_once are exclusive")
+        self.replan = replan
+        #: (tier, reason) of the last step()'s waypoint layer under `replan`.
+        self.last_cycle_tier = None
+        #: Whether the last step() solved the timing (not: it continued the kept refined plan).
+        self.last_cycle_timing_solved = False
+        # Why the next cycle must re-solve the routing (None: nothing).
+        self._unplanned_change = None
+        # Object id -> the workspace position it is predicted to rest at.
+        self._object_rest = {}
         self.time_cost = time_cost
         self.time_cost2 = time_cost2
         self.short_path_length = short_path_length
@@ -428,6 +478,8 @@ class GraphOfConstraintsMPC():
                                                 solver = waypoint_solver,
                                                 objective = waypoint_objective,
                                                 enforce_rigidity = waypoint_enforce_rigidity)
+        if replan is not None and not isinstance(self.waypoint_mpc, _VRPWaypointMPC):
+            raise NotImplementedError(f"replan needs a VRPWaypointMPC, not {type(self.waypoint_mpc).__name__}")
         if ((graph.alternative_groups or graph.repeat_reopen)
                 and not isinstance(self.waypoint_mpc, _VRPWaypointMPC)):
             raise NotImplementedError(
@@ -465,6 +517,11 @@ class GraphOfConstraintsMPC():
                                                     grad_tol, constraint_prune_margin,
                                                     max_collision_pairs_per_step,
                                                     max_obstacle_pairs_per_step)
+        self.track_splines = track_splines
+        if collision_refiner is not None:
+            if collision_refinement is not None:
+                raise ValueError("collision_refiner and collision_refinement are exclusive")
+            self._collision_refiner = collision_refiner
         if collision_refinement is not None:
             from .repulsive_refinement import SplineRefiner
             refine_obstacles = getattr(self, "obstacles", obstacles)
@@ -477,6 +534,74 @@ class GraphOfConstraintsMPC():
             success = self.waypoint_mpc.solve(self.remaining_phases, x)
             self.last_cycle_waypoints = self.waypoint_mpc.view_waypoints()
             return success
+
+    def _held_objects(self) -> set:
+        return {o for hold_id in self._hold_nominal_offsets for o in self.graph.hold_ops[hold_id].held_point_ids}
+
+    def _set_object_rest(self, x, objects=None) -> None:
+        held = self._held_objects()
+        for o in range(self.graph.num_objects) if objects is None else objects:
+            if o not in held:
+                self._object_rest[o] = np.asarray(self.graph.point_position(o, x), dtype=float)
+
+    def _plan_deviation(self, x):
+        """(agent deviation, agent, object deviation, object): the largest of
+        each, against the current plan's prediction (see ReplanPolicy)."""
+        from .traced_timing_mpc import _torus_columns, _wrapped
+
+        elapsed = self.last_cycle_time - self._prev_spline_time
+        agent_dev, agent = 0.0, -1
+        offsets = self.graph.agent_col_offsets
+        for i, spline in enumerate(self.last_cycle_splines):
+            q_plan = np.asarray(spline.eval(elapsed)[0], dtype=float)
+            d = _wrapped(x[offsets[i]:offsets[i + 1]] - q_plan, _torus_columns(self.graph._robot_specs[i]))
+            if np.linalg.norm(d) > agent_dev:
+                agent_dev, agent = float(np.linalg.norm(d)), i
+        object_dev, obj = 0.0, -1
+        held = self._held_objects()
+        for o, rest in self._object_rest.items():
+            if o in held:
+                continue
+            d = float(np.linalg.norm(np.asarray(self.graph.point_position(o, x)) - rest))
+            if d > object_dev:
+                object_dev, obj = d, o
+        return agent_dev, agent, object_dev, obj
+
+    def _choose_tier(self, x):
+        if self.last_cycle_waypoints is None or not self._has_prior_spline:
+            return 2, "no plan"
+        if self._unplanned_change is not None:
+            return 2, self._unplanned_change
+        p = self.replan
+        agent_dev, agent, object_dev, obj = self._plan_deviation(x)
+        if agent_dev >= p.large_deviation:
+            return 2, f"agent {agent} {agent_dev:.3g} off its plan"
+        if object_dev >= p.large_object_deviation:
+            return 2, f"object {obj} moved {object_dev:.3g}"
+        if agent_dev >= p.small_deviation:
+            return 1, f"agent {agent} {agent_dev:.3g} off its plan"
+        if object_dev >= p.small_object_deviation:
+            return 1, f"object {obj} moved {object_dev:.3g}"
+        return 0, "on plan"
+
+    def _solve_for_waypoints_by_tier(self, x) -> bool:
+        tier, reason = self._choose_tier(x)
+        if tier == 0:
+            self.last_cycle_tier = (0, reason)
+            return True
+        success = False
+        if tier == 1:
+            success = self.waypoint_mpc.solve_keeping_route(self.remaining_phases, x)
+            if not success:
+                tier, reason = 2, f"{reason}; the kept routing no longer applies"
+        if tier == 2:
+            success = self.waypoint_mpc.solve(self.remaining_phases, x)
+        self.last_cycle_tier = (tier, reason)
+        if success:
+            self.last_cycle_waypoints = self.waypoint_mpc.view_waypoints()
+            self._unplanned_change = None
+            self._set_object_rest(x)
+        return success
 
     def pass_node(self, node: int, assignments: np.ndarray):
         logger.info("Completed %s", self.graph.get_node_name(node))
@@ -600,7 +725,10 @@ class GraphOfConstraintsMPC():
             self.graph.get_grasp_changes(node, self.waypoint_mpc.view_assignments()))
         self._maybe_commit(node, self.waypoint_mpc.view_var_assignments())
         self._maybe_start_holds(node, x)
+        released = [o for hold in self.graph.hold_ops.values() if hold.v_node == node for o in hold.held_point_ids]
         self._maybe_end_holds(node)
+        # A released object rests where it was put down.
+        self._set_object_rest(x, released)
 
         group = self._alternatives_of(node)
         if node in self.graph.repeat_reopen:
@@ -673,6 +801,8 @@ class GraphOfConstraintsMPC():
             return False, False
         backtracked = self._backtrack(x)
         progressed = self._check_progression(x)
+        if backtracked:
+            self._unplanned_change = "backtrack"
         return backtracked, progressed
 
     def _blend_velocity_for_spline_fit(self, x_dot: np.ndarray) -> np.ndarray:
@@ -724,7 +854,22 @@ class GraphOfConstraintsMPC():
         var_assignments = self.waypoint_mpc.view_var_assignments()
         self.last_cycle_var_assignments = var_assignments
 
+        self.last_cycle_timing_solved = False
+        if (len(self.remaining_phases) > 0 and self.replan is not None and self.last_cycle_tier is not None
+                and self.last_cycle_tier[0] == 0 and self._has_prior_spline
+                and hasattr(self._collision_refiner, "advance")):
+            refine_start = time.perf_counter()
+            report = self._collision_refiner.advance(self.last_cycle_splines, x, x_dot,
+                                                     self.last_cycle_time - self._prev_spline_time,
+                                                     self.remaining_phases)
+            if report is not None:
+                self.last_cycle_collision_refinement = report
+                self.last_cycle_solve_times["refine"] = time.perf_counter() - refine_start
+                self._prev_spline_time = self.last_cycle_time
+                return True
+
         if len(self.remaining_phases) > 0:
+            self.last_cycle_timing_solved = True
             t_by_node = self.waypoint_mpc.view_t_by_node()
             # Computed from the OUTGOING self.last_cycle_splines, before
             # fill_cubic_splines below overwrites them -- see this method's
@@ -764,6 +909,18 @@ class GraphOfConstraintsMPC():
         else:
             return True
 
+
+    def _sample_splines(self):
+        """(points, vels, times): every agent's spline at the next
+        short_path_length steps of short_path_time_per_step."""
+        times = self.short_path_time_per_step * np.arange(1, self.short_path_length + 1)
+        points, vels = [], []
+        for t in times:
+            evals = [s.eval(min(t, s.end())) for s in self.last_cycle_splines]
+            points.append(np.concatenate([np.asarray(e[0], dtype=float) for e in evals]))
+            vels.append(np.concatenate([np.asarray(e[1], dtype=float) if t <= s.end() else np.zeros_like(e[1])
+                                        for e, s in zip(evals, self.last_cycle_splines)]))
+        return np.asarray(points), np.asarray(vels), times
 
     def _solve_for_short_path(self, x, x_dot):
         var_assignments = self.waypoint_mpc.view_var_assignments()
@@ -940,6 +1097,9 @@ class GraphOfConstraintsMPC():
         self._has_prior_spline = False
         self.remaining_phases = list(range(self.graph.structure.num_nodes))
         self._hold_nominal_offsets = {}
+        self.last_cycle_tier = None
+        self._unplanned_change = None
+        self._object_rest = {}
 
     def step(self, t, x, x_dot, teleport=False):
         "Returns the short horizon for the controller to execute."
@@ -967,7 +1127,7 @@ class GraphOfConstraintsMPC():
         self.last_cycle_solve_times["poll"] = time.perf_counter() - phase_start
 
         phase_start = time.perf_counter()
-        success = self._solve_for_waypoints(x)
+        success = self._solve_for_waypoints(x) if self.replan is None else self._solve_for_waypoints_by_tier(x)
         self.last_cycle_solve_times["waypoint"] = time.perf_counter() - phase_start
 
         if not success:
@@ -1016,6 +1176,11 @@ class GraphOfConstraintsMPC():
         if not success:
             self.last_cycle_solve_times["total"] = time.perf_counter() - step_start
             raise RuntimeError("TimingMPC Failed!")
+
+        if self.track_splines:
+            self.last_cycle_short_path = self._sample_splines()
+            self.last_cycle_solve_times["total"] = time.perf_counter() - step_start
+            return self.last_cycle_short_path
 
         phase_start = time.perf_counter()
         success = self._solve_for_short_path(x, x_dot)
