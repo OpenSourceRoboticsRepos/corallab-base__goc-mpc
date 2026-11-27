@@ -990,6 +990,46 @@ bool GraphTimingMPC::solve_dense(
 	return SolveSucceeded(layout, result);
 }
 
+void GraphTimingMPC::set_dense_solution(
+		const std::vector<Eigen::MatrixXd>& agent_wps,
+		const std::vector<Eigen::MatrixXd>& agent_vs,
+		const std::vector<Eigen::VectorXd>& agent_time_deltas,
+		const std::vector<std::vector<int>>& agent_node_ids,
+		const Eigen::VectorXi& var_assignments) {
+	const int n = _graph->num_agents;
+	if (static_cast<int>(agent_wps.size()) != n || static_cast<int>(agent_vs.size()) != n
+	    || static_cast<int>(agent_time_deltas.size()) != n || static_cast<int>(agent_node_ids.size()) != n) {
+		throw std::runtime_error("set_dense_solution: expected one entry per agent");
+	}
+	_last_var_assignments = var_assignments;
+	_wps_list.assign(agent_wps.begin(), agent_wps.end());
+	_vs_list.assign(agent_vs.begin(), agent_vs.end());
+	_time_deltas_list.assign(agent_time_deltas.begin(), agent_time_deltas.end());
+	_agent_nodes_list.assign(agent_node_ids.begin(), agent_node_ids.end());
+	_agent_block_active_list.assign(n, Eigen::MatrixXi());
+	_agent_dwells_list.assign(n, Eigen::VectorXd(0));
+	for (int i = 0; i < n; ++i) {
+		const int K = static_cast<int>(agent_node_ids[i].size());
+		const int a_d = _splines->at(i).ambient_dim();
+		const int t_d = _splines->at(i).tangent_dim();
+		if (agent_wps[i].rows() != K || agent_time_deltas[i].size() != K
+		    || (K > 0 && (agent_wps[i].cols() != a_d || agent_vs[i].rows() != K - 1 || agent_vs[i].cols() != t_d))) {
+			throw std::runtime_error("set_dense_solution: agent " + std::to_string(i)
+						 + "'s knots, velocities, time deltas and node ids disagree in shape");
+		}
+		if (K == 0) {
+			_agent_spline_length_map.erase(i);
+			_wps_list[i] = Eigen::MatrixXd(0, a_d);
+			_vs_list[i] = Eigen::MatrixXd(0, t_d);
+		} else {
+			_agent_spline_length_map[i] = K + 1;
+			_agent_dwells_list[i] = Eigen::VectorXd::Zero(K);
+		}
+	}
+	_last_iterations = 0;
+	_last_solve_time = 0.0;
+}
+
 int GraphTimingMPC::get_agent_spline_length(int agent) const {
 	if (!_agent_spline_length_map.contains(agent)) {
 		return 0;

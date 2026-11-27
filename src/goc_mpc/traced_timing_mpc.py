@@ -43,6 +43,18 @@ agent's first segment, from its current position, when that position lies
 within `path_reuse_tolerance` of the cached path to the same goal: the path
 from its nearest point on, starting at the current position.
 
+With `schedule="prioritized"`, the segments are not timed by the QP: they
+are planned (each agent's in one batch, every segment) and committed one
+motion at a time by `goc_mpc.prioritized.prioritize` (see its docstring),
+each concurrent where it stays clear of the agents' motions committed
+before it (`agent_gaps`) and the scene (the planner's `motions_valid`),
+else with the others parked (the planner's `plan_batch(..., parked=...)`),
+and timed under `vmax`; the result is stored as the solution
+(`GraphTimingMPC.set_dense_solution`). The schedule is kept: `advance`
+continues it (GraphOfConstraintsMPC does on cycles whose plan stands, under
+a `ReplanPolicy`), each later solve schedules anew from the current state,
+at rest. `last_schedule` holds the last one.
+
 `ntfields` and `fast_ntfields` are optional dependencies (the `ntfields` and
 `fast-ntfields` extras), imported only when some agent has a field.
 """
@@ -403,7 +415,31 @@ class TracedTimingMPC:
             # How far a cached segment's endpoints may have moved and still
             # be reused.
             path_endpoint_tolerance: float = 1e-4,
+            # "dense": the timing QP through the planned paths.
+            # "prioritized": the prioritized schedule (see the module
+            # docstring), with `agent_gaps(a, Qa, b, Qb)` (per sample the
+            # least gap between agent a at configurations Qa and b at Qb),
+            # each joint under `vmax`, the agents `clear_margin` apart at
+            # every `check_dt`, and every knot interval at least `min_dt`.
+            schedule: str = "dense",
+            agent_gaps: Callable | None = None,
+            vmax: float = 1.0,
+            clear_margin: float = 0.01,
+            check_dt: float = 0.02,
+            min_dt: float = 0.02,
     ):
+        if schedule not in ("dense", "prioritized"):
+            raise ValueError(f"schedule must be 'dense' or 'prioritized', not {schedule!r}")
+        if schedule == "prioritized" and (agent_gaps is None or planned_segments is not None):
+            raise ValueError("schedule='prioritized' needs agent_gaps and plans every segment (planned_segments=None)")
+        self.schedule = schedule
+        self.agent_gaps = agent_gaps
+        self.vmax, self.clear_margin, self.check_dt, self.min_dt = vmax, clear_margin, check_dt, min_dt
+        #: The last prioritized schedule (`goc_mpc.prioritized.Schedule`), and
+        #: how far into it the solution is (s).
+        self.last_schedule = None
+        self._elapsed = 0.0
+        self._v_now = None
         if len(fields) != graph.num_agents:
             raise ValueError(f"fields has {len(fields)} entries for {graph.num_agents} agents")
         self.segment_planners = [None] * graph.num_agents if segment_planners is None else list(segment_planners)
@@ -694,6 +730,14 @@ class TracedTimingMPC:
                                                     np.array(goal, dtype=float), np.asarray(path, dtype=float))
         self.last_traced = [dict(agent=i, goal_node=g, source=src, path=np.asarray(p, dtype=float))
                             for (i, g, src), p in zip(sources, traced)]
+        if self.schedule == "prioritized":
+            self._traced_by_agent = []
+            rest = list(traced)
+            for i, segments in enumerate(agent_segments):
+                mine, rest = rest[:len(segments)], rest[len(segments):]
+                failed = {g for a, g in self.last_failed_arcs if a == i}
+                self._traced_by_agent.append([None if int(agent_nodes[i][k]) in failed else np.asarray(p, dtype=float)
+                                              for k, p in enumerate(mine)])
         agent_dense_wps = []
         agent_dense_node_ids = []
         for i, segments in enumerate(agent_segments):
@@ -711,6 +755,8 @@ class TracedTimingMPC:
         # timing (see GraphOfConstraints.reindex_agent_interactions).
         agent_interactions = GraphOfConstraints.reindex_agent_interactions(
             agent_interactions, agent_dense_node_ids)
+        if self.schedule == "prioritized":
+            return self._solve_prioritized(x0, agent_nodes, agent_segments, var_assignments, t_by_node)
         if self.extra_interactions:
             from ._ext.goc_mpc import AgentInteraction
 
@@ -727,6 +773,76 @@ class TracedTimingMPC:
             x0, v0, agent_dense_wps, agent_dense_node_ids, agent_interactions,
             var_assignments)
         return success
+
+    def _solve_prioritized(self, x0, agent_nodes, agent_segments, var_assignments, t_by_node):
+        from .prioritized import prioritize
+
+        graph = self.graph
+        offsets = graph.agent_col_offsets
+        owned = {int(v) for nodes in agent_nodes for v in nodes}
+        min_tau = dict(graph.edge_min_tau_map)
+        into = {}
+        for u in owned:
+            for edge in graph.structure.neighbors(u):
+                if edge.label is True and edge.to in owned:
+                    into.setdefault(edge.to, []).append((u, float(min_tau.get((u, edge.to), 0.0))))
+        rank = {int(v): k for nodes in agent_nodes for k, v in enumerate(nodes)}
+        t_by_node = np.asarray(t_by_node, dtype=float)
+        arrival = (lambda v: float(t_by_node[v])) if len(t_by_node) > max(owned, default=-1) else rank.__getitem__
+        x0s = [np.asarray(x0[offsets[i]:offsets[i + 1]], dtype=float) for i in range(graph.num_agents)]
+        schedule = prioritize(
+            x0s, [[int(v) for v in nodes] for nodes in agent_nodes],
+            [[np.asarray(goal, dtype=float) for _start, goal in segments] for segments in agent_segments],
+            self._traced_by_agent, self.segment_planners, arrival=arrival, into=lambda v: into.get(v, []),
+            dwell=graph.get_node_dwell, agent_gaps=self.agent_gaps, vmax=self.vmax,
+            clear_margin=self.clear_margin, check_dt=self.check_dt, min_dt=self.min_dt)
+        self.last_schedule = schedule
+        if schedule.blocked is not None:
+            print(f"TracedTimingMPC: no prioritized schedule: {schedule.blocked}")
+            return False
+        self._elapsed = 0.0
+        self._var_assignments = var_assignments
+        self._store_schedule()
+        return True
+
+    def _store_schedule(self):
+        """Stores the kept schedule from `_elapsed` on as the solution."""
+        from .prioritized import velocity_at
+
+        wps, vs, deltas, ids, v_now = [], [], [], [], []
+        for i, knots in enumerate(self.last_schedule.knots):
+            ahead = [k for k in knots[1:] if k.t > self._elapsed + 1e-9]
+            dim = self.graph.robot_ambient_dim(i)
+            v_now.append(velocity_at(knots, self._elapsed))
+            if not ahead:
+                wps.append(np.zeros((0, dim)))
+                vs.append(np.zeros((0, dim)))
+                deltas.append(np.zeros(0))
+                ids.append([])
+                continue
+            wps.append(np.stack([k.q for k in ahead]))
+            vs.append(np.stack([k.v for k in ahead[:-1]]) if len(ahead) > 1 else np.zeros((0, dim)))
+            deltas.append(np.diff(np.array([self._elapsed] + [k.t for k in ahead])))
+            ids.append([k.node for k in ahead])
+        self._v_now = np.concatenate(v_now)
+        self._timing.set_dense_solution(wps, vs, deltas, ids, self._var_assignments)
+
+    @property
+    def keeps_plan(self):
+        return self.schedule == "prioritized"
+
+    def advance(self, elapsed, remaining_vertices):
+        """Continues the kept schedule `elapsed` s on; False (re-solve) if
+        there is none, or a remaining node it reaches has been passed."""
+        if self.last_schedule is None or self.last_schedule.blocked is not None:
+            return False
+        self._elapsed += elapsed
+        scheduled = {k.node for knots in self.last_schedule.knots for k in knots if k.node >= 0}
+        ahead = {k.node for knots in self.last_schedule.knots for k in knots if k.node >= 0 and k.t > self._elapsed}
+        if any(int(v) in scheduled and int(v) not in ahead for v in remaining_vertices):
+            return False
+        self._store_schedule()
+        return True
 
     def _cached_segment(self, agent, start_node, goal_node, start, goal):
         """The cached path for this segment, if it still applies (see the
@@ -774,6 +890,8 @@ class TracedTimingMPC:
         return self._timing.set_progressed_time(delta, tau_cutoff)
 
     def fill_cubic_splines(self, splines, x0, v0):
+        if self.schedule == "prioritized" and self._v_now is not None:
+            v0 = self._v_now  # the schedule's own velocity now (at rest after a solve)
         return self._timing.fill_cubic_splines(splines, x0, v0)
 
     def get_next_taus(self):

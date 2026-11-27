@@ -855,9 +855,16 @@ class GraphOfConstraintsMPC():
         self.last_cycle_var_assignments = var_assignments
 
         self.last_cycle_timing_solved = False
-        if (len(self.remaining_phases) > 0 and self.replan is not None and self.last_cycle_tier is not None
-                and self.last_cycle_tier[0] == 0 and self._has_prior_spline
-                and hasattr(self._collision_refiner, "advance")):
+        on_plan = (len(self.remaining_phases) > 0 and self.replan is not None and self.last_cycle_tier is not None
+                   and self.last_cycle_tier[0] == 0 and self._has_prior_spline)
+        # A timing solver that keeps its plan (`keeps_plan`, e.g. TracedTimingMPC's
+        # prioritized schedule) continues it while the plan stands.
+        if on_plan and getattr(self.timing_mpc, "keeps_plan", False):
+            if self.timing_mpc.advance(self.last_cycle_time - self._prev_spline_time, self._active_phases()):
+                self.timing_mpc.fill_cubic_splines(self.last_cycle_splines, x, x_dot)
+                self._prev_spline_time = self.last_cycle_time
+                return True
+        if on_plan and hasattr(self._collision_refiner, "advance"):
             refine_start = time.perf_counter()
             report = self._collision_refiner.advance(self.last_cycle_splines, x, x_dot,
                                                      self.last_cycle_time - self._prev_spline_time,

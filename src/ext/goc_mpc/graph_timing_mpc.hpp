@@ -297,6 +297,20 @@ struct GraphTimingMPC {
 			  const std::vector<AgentInteraction>& agent_interactions,
 			  const Eigen::VectorXi& var_assignments = Eigen::VectorXi());
 
+	// Stores a given solution in place of a solve: per agent its knots
+	// after the current state (`agent_wps[i]`, K_i x ambient), the
+	// velocities at the interior ones (K_i - 1 x tangent; the first knot's
+	// is fill_cubic_splines' v0, the last's zero), the time from each knot
+	// to the next (K_i, from the current state) and each knot's node id (-1:
+	// synthetic). No dwells are added (a wait is its own knot) and every
+	// knot is active for every block. Every other method then works on it
+	// as on a solve's.
+	void set_dense_solution(const std::vector<Eigen::MatrixXd>& agent_wps,
+				const std::vector<Eigen::MatrixXd>& agent_vs,
+				const std::vector<Eigen::VectorXd>& agent_time_deltas,
+				const std::vector<std::vector<int>>& agent_node_ids,
+				const Eigen::VectorXi& var_assignments = Eigen::VectorXi());
+
 	int get_agent_spline_length(int agent) const;
 	std::vector<int> get_agent_spline_nodes(int agent) const;
 
