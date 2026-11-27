@@ -665,8 +665,13 @@ class GraphOfConstraintsMPC():
                 logger.debug("Did not complete %s -- a predecessor is still remaining",
                              self.graph.get_node_name(node))
                 continue
+            # Routing-exempt constraints (add_constraint(routes=False), e.g. a
+            # joint-limit box on every agent at every node) bound the waypoints,
+            # not progress: another agent in transit outside them doesn't hold
+            # this node back.
+            exempt = self.graph.phi_routing_exempt
             phi_results = {phi_id: self.graph.evaluate_phi(phi_id, x, assignments, self.phi_tolerance)
-                           for phi_id in self.graph.get_phi_ids(node)}
+                           for phi_id in self.graph.get_phi_ids(node) if phi_id not in exempt}
             if not all(phi_results.values()):
                 if logger.isEnabledFor(logging.DEBUG):
                     failed = {phi_id: self.graph.evaluate_phi_value(phi_id, x, assignments)
@@ -857,6 +862,8 @@ class GraphOfConstraintsMPC():
         self.last_cycle_timing_solved = False
         on_plan = (len(self.remaining_phases) > 0 and self.replan is not None and self.last_cycle_tier is not None
                    and self.last_cycle_tier[0] == 0 and self._has_prior_spline)
+        if hasattr(self.timing_mpc, "set_time"):
+            self.timing_mpc.set_time(self.last_cycle_time)
         # A timing solver that keeps its plan (`keeps_plan`, e.g. TracedTimingMPC's
         # prioritized schedule) continues it while the plan stands.
         if on_plan and getattr(self.timing_mpc, "keeps_plan", False):

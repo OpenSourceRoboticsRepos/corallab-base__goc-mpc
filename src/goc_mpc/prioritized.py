@@ -131,7 +131,7 @@ class Schedule:
 
 
 def prioritize(x0s, agent_nodes, goals, free_paths, planners, *, arrival, into, dwell, agent_gaps, vmax,
-               clear_margin=0.01, check_dt=0.02, min_dt=0.02, scene_samples=16):
+               done=lambda node: None, clear_margin=0.01, check_dt=0.02, min_dt=0.02, scene_samples=16):
     """The prioritized schedule (see the module docstring).
 
     x0s: per agent its current configuration. agent_nodes: per agent its
@@ -141,7 +141,8 @@ def prioritize(x0s, agent_nodes, goals, free_paths, planners, *, arrival, into, 
     optionally `motions_valid`). arrival(node): the waypoint layer's arrival
     time (the commit order). into(node): [(u, gap)], the graph orderings
     into it. dwell(node): its dwell. agent_gaps(a, Qa, b, Qb): per sample the
-    least gap between agent a at Qa and b at Qb."""
+    least gap between agent a at Qa and b at Qb. done(node): when a node no
+    longer remaining was reached (s, relative to now: <= 0), or None (now)."""
     n = len(x0s)
     tl = [[Knot(0.0, np.asarray(x0s[a], dtype=float), np.zeros_like(x0s[a], dtype=float))] for a in range(n)]
     bounds = [[] for _ in range(n)]
@@ -186,8 +187,9 @@ def prioritize(x0s, agent_nodes, goals, free_paths, planners, *, arrival, into, 
             if any(u not in arrived for u, _ in preds):
                 why.append(f"agent {a} -> node {v}: waits for an ordering")
                 continue
+            past = [(0.0 if done(u) is None else done(u)) + g for u, g in into(v) if u not in pending]
             last = tl[a][-1]
-            t_min = snap(max([ready[a]] + [arrived[u] + g for u, g in preds]), last.t)
+            t_min = snap(max([ready[a]] + [arrived[u] + g for u, g in preds] + past), last.t)
             t_serial = snap(max([t_min] + [tl[b][-1].t for b in range(n) if b != a]), last.t)
             hold = lambda t: [] if t - last.t <= 1e-9 else [Knot(t, last.q.copy(), np.zeros_like(last.v))]
             options = []

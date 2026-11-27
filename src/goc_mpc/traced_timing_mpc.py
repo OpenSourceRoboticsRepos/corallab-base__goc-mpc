@@ -440,6 +440,12 @@ class TracedTimingMPC:
         self.last_schedule = None
         self._elapsed = 0.0
         self._v_now = None
+        #: The controller's clock (`set_time`), and each node's arrival in the
+        #: schedules so far, on that clock.
+        self._now = 0.0
+        self._arrivals = {}
+        #: Why the last `advance` re-solved instead (None: it didn't).
+        self.last_advance_failure = None
         if len(fields) != graph.num_agents:
             raise ValueError(f"fields has {len(fields)} entries for {graph.num_agents} agents")
         self.segment_planners = [None] * graph.num_agents if segment_planners is None else list(segment_planners)
@@ -795,11 +801,13 @@ class TracedTimingMPC:
             [[np.asarray(goal, dtype=float) for _start, goal in segments] for segments in agent_segments],
             self._traced_by_agent, self.segment_planners, arrival=arrival, into=lambda v: into.get(v, []),
             dwell=graph.get_node_dwell, agent_gaps=self.agent_gaps, vmax=self.vmax,
+            done=lambda u: self._arrivals[u] - self._now if u in self._arrivals else None,
             clear_margin=self.clear_margin, check_dt=self.check_dt, min_dt=self.min_dt)
         self.last_schedule = schedule
         if schedule.blocked is not None:
             print(f"TracedTimingMPC: no prioritized schedule: {schedule.blocked}")
             return False
+        self._arrivals.update({v: self._now + end for _a, v, _start, end, _kind in schedule.motions})
         self._elapsed = 0.0
         self._var_assignments = var_assignments
         self._store_schedule()
@@ -827,6 +835,10 @@ class TracedTimingMPC:
         self._v_now = np.concatenate(v_now)
         self._timing.set_dense_solution(wps, vs, deltas, ids, self._var_assignments)
 
+    def set_time(self, t):
+        """The controller's clock now (s): when the schedules' nodes arrive."""
+        self._now = float(t)
+
     @property
     def keeps_plan(self):
         return self.schedule == "prioritized"
@@ -834,12 +846,16 @@ class TracedTimingMPC:
     def advance(self, elapsed, remaining_vertices):
         """Continues the kept schedule `elapsed` s on; False (re-solve) if
         there is none, or a remaining node it reaches has been passed."""
+        self.last_advance_failure = None
         if self.last_schedule is None or self.last_schedule.blocked is not None:
+            self.last_advance_failure = "no schedule"
             return False
         self._elapsed += elapsed
         scheduled = {k.node for knots in self.last_schedule.knots for k in knots if k.node >= 0}
         ahead = {k.node for knots in self.last_schedule.knots for k in knots if k.node >= 0 and k.t > self._elapsed}
-        if any(int(v) in scheduled and int(v) not in ahead for v in remaining_vertices):
+        passed = [int(v) for v in remaining_vertices if int(v) in scheduled and int(v) not in ahead]
+        if passed:
+            self.last_advance_failure = f"node {passed[0]} reached but not completed"
             return False
         self._store_schedule()
         return True
