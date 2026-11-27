@@ -569,7 +569,8 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_readwrite("seed", &RouteSolverOptions::seed)
                 .def_readwrite("fix_to_start", &RouteSolverOptions::fix_to_start)
                 .def_readwrite("occupancy_margin", &RouteSolverOptions::occupancy_margin)
-                .def_readwrite("occupancy_until_next", &RouteSolverOptions::occupancy_until_next);
+                .def_readwrite("occupancy_until_next", &RouteSolverOptions::occupancy_until_next)
+                .def_readwrite("occupancy_no_good_rounds", &RouteSolverOptions::occupancy_no_good_rounds);
         py::class_<OccupancyOrder>(goc_mpc, "OccupancyOrder")
                 .def_readonly("first_agent", &OccupancyOrder::first_agent)
                 .def_readonly("first_node", &OccupancyOrder::first_node)

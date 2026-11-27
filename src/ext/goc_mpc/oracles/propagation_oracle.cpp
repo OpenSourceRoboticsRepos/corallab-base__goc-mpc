@@ -1271,6 +1271,21 @@ private:
 		return scene;
 	}
 
+	// Per configuration of j at sg: why it breaks one of the request's
+	// avoidances ("" when it keeps them all).
+	std::vector<std::string> AvoidHits(int sg, int j, const std::vector<Eigen::VectorXd>& qs) const {
+		std::vector<std::string> out(qs.size());
+		if (m.c.checker == nullptr) return out;
+		for (const ConfigurationAvoidance& a : m.c.req.avoid) {
+			if (a.node != m.c.node_of[sg] || a.agent != j) continue;
+			const Eigen::MatrixXd gaps = m.c.checker->AgentGaps(m.g, j, qs, a.other, {a.other_configuration});
+			for (size_t b = 0; b < qs.size(); ++b)
+				if (out[b].empty() && gaps(b, 0) < a.margin)
+					out[b] = fmt::format("within {:.3f} m of agent {}'s no-good configuration", gaps(b, 0), a.other);
+		}
+		return out;
+	}
+
 	// Step 2: one IK solve. 1: set, 0: none ready, -1: failed.
 	int SolveOneIK() {
 		for (int sg : m.order) {
@@ -1354,12 +1369,15 @@ private:
 					"PropagationOracle: agent {}'s IK solver gave a {}-wide configuration, not {}", j, qi.size(), d));
 		std::vector<Eigen::VectorXd> free;
 		std::vector<std::string> hits;
+		bool avoided = false;
 		if (m.c.checker != nullptr) {
 			const CollisionScene scene = Scene(sg, j, &source);
 			const std::vector<CollisionResult> results = m.c.checker->CheckBatch(m.g, j, q, scene);
+			const std::vector<std::string> avoid = AvoidHits(sg, j, q);
 			for (size_t b = 0; b < q.size(); ++b) {
-				if (results[b].free) free.push_back(q[b]);
-				else hits.push_back(results[b].hit);
+				if (results[b].free && avoid[b].empty()) free.push_back(q[b]);
+				else hits.push_back(results[b].free ? avoid[b] : results[b].hit);
+				avoided = avoided || (results[b].free && !avoid[b].empty());
 			}
 		} else {
 			free = q;
@@ -1368,7 +1386,7 @@ private:
 		cell_candidates.rejected = hits;
 		if (free.empty()) {
 			out.candidates.push_back(std::move(cell_candidates));
-			Fail(source, !solver.complete(),
+			Fail(source, !solver.complete() || avoided,
 			     fmt::format("{}: all {} IK branches collide ({})", at, q.size(), fmt::join(hits, "; ")));
 			return -1;
 		}
@@ -1553,9 +1571,10 @@ private:
 				std::vector<Eigen::VectorXd> qs;
 				for (const Option& o : found) qs.push_back(o.q);
 				const std::vector<CollisionResult> results = m.c.checker->CheckBatch(g, j, qs, scene);
+				const std::vector<std::string> avoid = AvoidHits(sg, j, qs);
 				for (size_t b = 0; b < found.size(); ++b) {
-					if (results[b].free) free.push_back(found[b]);
-					else hits.push_back(results[b].hit);
+					if (results[b].free && avoid[b].empty()) free.push_back(found[b]);
+					else hits.push_back(results[b].free ? avoid[b] : results[b].hit);
 				}
 			} else {
 				free = std::move(found);
@@ -1900,9 +1919,10 @@ private:
 		if (m.c.checker != nullptr) {
 			const CollisionScene scene = Scene(sg, j, &source);
 			const std::vector<CollisionResult> results = m.c.checker->CheckBatch(g, j, qs, scene);
+			const std::vector<std::string> avoid = AvoidHits(sg, j, qs);
 			for (size_t b = 0; b < qs.size(); ++b) {
-				if (results[b].free) free_idx.push_back(static_cast<int>(b));
-				else hits.push_back(results[b].hit);
+				if (results[b].free && avoid[b].empty()) free_idx.push_back(static_cast<int>(b));
+				else hits.push_back(results[b].free ? avoid[b] : results[b].hit);
 			}
 		} else {
 			for (size_t b = 0; b < qs.size(); ++b) free_idx.push_back(static_cast<int>(b));
@@ -2155,6 +2175,10 @@ private:
 				if (!result.free) {
 					out.violation += 1.0;
 					out.violations.push_back(fmt::format("node {}: {}", scene.node, result.hit));
+				}
+				if (const std::string avoid = AvoidHits(sg, j, {q}).front(); !avoid.empty()) {
+					out.violation += 1.0;
+					out.violations.push_back(fmt::format("node {} agent {}: {}", scene.node, j, avoid));
 				}
 				scene.others.emplace_back(j, q);
 			}

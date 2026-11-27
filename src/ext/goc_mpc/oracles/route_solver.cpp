@@ -375,6 +375,7 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 						if (gaps(0, k) < options.occupancy_margin) in.conflicts.push_back({a, 0, b, at[b][k]});
 				}
 		in.occupancy_until_next = options.occupancy_until_next;
+		in.occupancy_assumptions = options.occupancy_no_good_rounds > 0;
 		out.occupancy_conflicts = static_cast<int>(in.conflicts.size());
 		out.occupancy_check_time = std::chrono::duration<double>(std::chrono::steady_clock::now() - check0).count();
 		// Each conflict can delay a stop by the other's dwell.
@@ -417,6 +418,31 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		out.log.insert(out.log.end(), solution.log.begin(), solution.log.end());
 		if (!solution.success) {
 			out.log.push_back(fmt::format("{}: {}", out.solver, status));
+			if (!in.conflicts.empty() && status == "INFEASIBLE") {
+				std::vector<int> core = solution.infeasible_conflicts;
+				if (core.empty())
+					for (size_t k = 0; k < in.conflicts.size(); ++k) core.push_back(static_cast<int>(k));
+				std::vector<std::string> pairs;
+				for (const int k : core) {
+					const RouteConflict& c = in.conflicts[k];
+					OccupancyConflict o;
+					o.first_agent = c.a;
+					o.first_node = in.node_of[c.u];
+					o.first_configuration = c.u == 0 ? Eigen::VectorXd(x0.segment(graph.agent_col_offset(c.a),
+												      graph.robot_ambient_dim(c.a)))
+									 : q[c.u - 1][c.a];
+					o.second_agent = c.b;
+					o.second_node = in.node_of[c.v];
+					o.second_configuration = q[c.v - 1][c.b];
+					out.infeasible_occupancy.push_back(o);
+					pairs.push_back(fmt::format("agent {} at {} / agent {} at {}", c.a,
+								    c.u == 0 ? std::string("its start") : graph.get_node_name(o.first_node),
+								    c.b, graph.get_node_name(o.second_node)));
+				}
+				out.log.push_back(fmt::format("occupancy conflicts sufficient for the infeasibility{}: {}",
+							      solution.infeasible_conflicts.empty() ? " (all; none named)" : "",
+							      fmt::join(pairs, "; ")));
+			}
 			out.time = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 			return out;
 		}

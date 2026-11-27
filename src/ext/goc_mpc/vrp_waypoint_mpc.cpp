@@ -103,6 +103,11 @@ bool VRPWaypointMPC::SolveImpl(const std::vector<int>& remaining_vertices, const
 	std::vector<int> active;
 	std::optional<InitialGuess> guess;
 	RouteSolution routes;
+	// Configuration no-goods from infeasible occupancy, kept for every later
+	// attempt of this solve, and what each round added.
+	std::vector<ConfigurationAvoidance> avoid;
+	std::vector<std::string> no_good_log;
+	int rounds = 0;
 	for (;;) {
 		std::set<int> drop;
 		for (size_t k = 0; k < groups.size(); ++k)
@@ -118,9 +123,53 @@ bool VRPWaypointMPC::SolveImpl(const std::vector<int>& remaining_vertices, const
 		request.x0 = x0;
 		request.previous_assignments = _var_assignments;
 		request.previous = _initial_guess ? &*_initial_guess : nullptr;
+		request.avoid = avoid;
 		guess = _initialization_oracle->Initialize(request);
 		routes = SolveRoutes(g, *guess, x_depot, arc_cost, IsMinMax(_objective), _length_weight, route_solver,
 				     _route_solution && _route_solution->success ? &*_route_solution : nullptr, checker);
+		if (routes.success) break;
+		// Occupancy made the routing infeasible: a conflict sufficient for it
+		// becomes a no-good (one agent's configuration at its node kept clear
+		// of the other agent's, there or at its start), tried one at a time
+		// until the oracle keeps it and the routing either solves or names a
+		// new infeasible set; up to occupancy_no_good_rounds rounds.
+		while (!routes.success && !routes.infeasible_occupancy.empty() &&
+		       rounds < route_solver.occupancy_no_good_rounds) {
+			++rounds;
+			const double margin = std::max(0.0, route_solver.occupancy_margin);
+			std::vector<ConfigurationAvoidance> candidates;
+			for (const OccupancyConflict& c : routes.infeasible_occupancy) {
+				candidates.push_back({c.second_node, c.second_agent, c.first_agent, c.first_configuration, margin});
+				if (c.first_node >= 0)
+					candidates.push_back({c.first_node, c.first_agent, c.second_agent, c.second_configuration, margin});
+			}
+			bool kept = false;
+			for (size_t k = 0; k < candidates.size() && !kept; ++k) {
+				request.avoid = avoid;
+				request.avoid.push_back(candidates[k]);
+				InitialGuess tried = _initialization_oracle->Initialize(request);
+				RouteSolution routed = SolveRoutes(g, tried, x_depot, arc_cost, IsMinMax(_objective), _length_weight,
+								   route_solver,
+								   _route_solution && _route_solution->success ? &*_route_solution : nullptr,
+								   checker);
+				const ConfigurationAvoidance& a = candidates[k];
+				if (!routed.success && routed.infeasible_occupancy.empty()) {
+					no_good_log.push_back(fmt::format("occupancy no-good round {}: agent {} at {} clear of agent {}: "
+									  "the oracle or routing fails with it",
+									  rounds, a.agent, g.get_node_name(a.node), a.other));
+					continue;
+				}
+				avoid.push_back(a);
+				guess = std::move(tried);
+				routes = std::move(routed);
+				kept = true;
+				no_good_log.push_back(fmt::format("occupancy no-good round {}: agent {} at {} kept clear of agent {}; "
+								  "routing {}",
+								  rounds, a.agent, g.get_node_name(a.node), a.other,
+								  routes.success ? "solved" : "still infeasible"));
+			}
+			if (!kept) break;
+		}
 		if (routes.success) break;
 
 		int k = static_cast<int>(groups.size()) - 1;
@@ -130,6 +179,7 @@ bool VRPWaypointMPC::SolveImpl(const std::vector<int>& remaining_vertices, const
 		}
 		if (k < 0) break;  // every choice tried
 	}
+	routes.log.insert(routes.log.begin(), no_good_log.begin(), no_good_log.end());
 	if (keep_route && !routes.success) {
 		_last_solve_time = _timer.Tick();
 		return false;

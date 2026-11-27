@@ -82,6 +82,16 @@ struct CouplingOptions {
 	int assignments_tried = 0;
 };
 
+// A no-good on one cell: `agent`'s configuration at `node` keeps a sphere
+// gap of at least `margin` from `other` at `other_configuration`.
+struct ConfigurationAvoidance {
+	int node = -1;
+	int agent = -1;
+	int other = -1;
+	Eigen::VectorXd other_configuration;
+	double margin = 0.0;
+};
+
 struct InitializationRequest {
 	const GraphOfConstraints* graph = nullptr;
 	// The remaining graph nodes the solve covers.
@@ -93,6 +103,9 @@ struct InitializationRequest {
 	Eigen::VectorXi previous_assignments;
 	// The previous solve's guess (warm start), or null.
 	const InitialGuess* previous = nullptr;
+	// Configurations to keep clear of (an oracle with a collision checker
+	// rejects the candidates that come closer, as it rejects colliding ones).
+	std::vector<ConfigurationAvoidance> avoid;
 };
 
 // A starting point for every decision of the solve, in graph terms.

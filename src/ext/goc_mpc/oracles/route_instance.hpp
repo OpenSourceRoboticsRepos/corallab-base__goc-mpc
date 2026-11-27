@@ -50,6 +50,10 @@ struct RouteSolverOptions {
 	// Executing the routes one motion at a time, in the order of their
 	// arrival times, then never waits on a conflict.
 	bool occupancy_until_next = false;
+	// VRPWaypointMPC: when the routing is infeasible under occupancy, rounds
+	// of re-running the oracle with the conflicts CP-SAT found sufficient for
+	// the infeasibility as configuration no-goods, then routing again.
+	int occupancy_no_good_rounds = 0;
 };
 
 // A condition over the routing's choices, which gates an ordering.
@@ -120,6 +124,9 @@ struct RouteInstance {
 	std::vector<RouteOrdering> orderings;
 	std::vector<RouteConflict> conflicts;
 	bool occupancy_until_next = false;
+	// Each conflict under its own assumption, so an infeasible solve names
+	// the conflicts sufficient for it (for occupancy no-goods).
+	bool occupancy_assumptions = false;
 	// Guards that must not hold (an ordering into a node already done).
 	std::vector<RouteGuard> forbidden;
 	// Per row: the agents it may take (empty: any), or the agent it is
@@ -159,6 +166,9 @@ struct RouteInstanceSolution {
 	// Per instance conflict: 1 when a's u went first, 0 when b's v did, -1
 	// when not both agents visit.
 	std::vector<int> occupancy_first;
+	// When infeasible with occupancy_assumptions: instance conflicts
+	// sufficient for the infeasibility, empty when it holds without them.
+	std::vector<int> infeasible_conflicts;
 	std::vector<std::string> log;
 };
 

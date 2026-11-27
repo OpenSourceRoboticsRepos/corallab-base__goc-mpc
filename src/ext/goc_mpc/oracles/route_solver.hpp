@@ -53,6 +53,13 @@ struct OccupancyOrder {
 	double separation = 0.0;
 };
 
+// Two agents' configurations whose occupancies conflict: first_agent's at
+// first_node (-1: its start) and second_agent's at second_node.
+struct OccupancyConflict {
+	int first_agent = -1, first_node = -1, second_agent = -1, second_node = -1;
+	Eigen::VectorXd first_configuration, second_configuration;
+};
+
 struct RouteSolution {
 	bool success = false;
 	std::string solver;
@@ -81,6 +88,9 @@ struct RouteSolution {
 	int occupancy_conflicts = 0;
 	std::vector<OccupancyOrder> occupancy_orders;
 	double occupancy_check_time = 0.0;
+	// When the routing is infeasible under occupancy: conflicts sufficient
+	// for it (every conflict when CP-SAT named none).
+	std::vector<OccupancyConflict> infeasible_occupancy;
 	double time = 0.0;
 	std::vector<std::string> log;
 };

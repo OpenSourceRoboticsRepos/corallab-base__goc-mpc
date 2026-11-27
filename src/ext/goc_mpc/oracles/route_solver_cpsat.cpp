@@ -199,28 +199,34 @@ RouteInstanceSolution SolveRouteInstanceCpSat(const RouteInstance& in, const Rou
 		if (it == visits[j].end()) return std::nullopt;
 		return it->second;
 	};
+	// With occupancy_assumptions, each conflict holds under its own
+	// assumption, so an infeasible solve names the conflicts sufficient for
+	// it; otherwise unconditionally.
+	std::vector<sat::BoolVar> holds;
 	for (const RouteConflict& c : in.conflicts) {
-		const sat::BoolVar x = m.NewBoolVar();
+		const sat::BoolVar x = m.NewBoolVar(), h = in.occupancy_assumptions ? m.NewBoolVar() : m.TrueVar();
 		first.push_back(x);
+		holds.push_back(h);
 		const auto va = visit_of(c.a, c.u), vb = visit_of(c.b, c.v);
 		if (!va || !vb) continue;
-		const std::vector<sat::BoolVar> both = {*va, *vb};
-		if (c.u == 0) m.AddBoolAnd({x});
+		const std::vector<sat::BoolVar> both = {*va, *vb, h};
+		if (c.u == 0) m.AddBoolAnd({x}).OnlyEnforceIf(h);
 		if (in.occupancy_until_next) {
 			// The first's occupancy ends at its next arrival, one tick before the second's starts.
 			for (const auto& [w, lit] : next[c.a][c.u])
-				m.AddGreaterOrEqual(t[c.v], t[w] + 1).OnlyEnforceIf({x, lit, both[1]});
+				m.AddGreaterOrEqual(t[c.v], t[w] + 1).OnlyEnforceIf({x, lit, *vb, h});
 			for (const auto& [w, lit] : next[c.b][c.v])
-				m.AddGreaterOrEqual(t[c.u], t[w] + 1).OnlyEnforceIf({x.Not(), lit, both[0]});
+				m.AddGreaterOrEqual(t[c.u], t[w] + 1).OnlyEnforceIf({x.Not(), lit, *va, h});
 		} else {
-			m.AddGreaterOrEqual(t[c.v], t[c.u] + ticks(in.dwell[c.u])).OnlyEnforceIf({x, both[0], both[1]});
-			m.AddGreaterOrEqual(t[c.u], t[c.v] + ticks(in.dwell[c.v])).OnlyEnforceIf({x.Not(), both[0], both[1]});
+			m.AddGreaterOrEqual(t[c.v], t[c.u] + ticks(in.dwell[c.u])).OnlyEnforceIf({x, *va, *vb, h});
+			m.AddGreaterOrEqual(t[c.u], t[c.v] + ticks(in.dwell[c.v])).OnlyEnforceIf({x.Not(), *va, *vb, h});
 		}
 		if (const auto l = last[c.a].find(c.u); l != last[c.a].end())
 			m.AddBoolOr({x.Not(), l->second.Not()}).OnlyEnforceIf(both);
 		if (const auto l = last[c.b].find(c.v); l != last[c.b].end())
 			m.AddBoolOr({x, l->second.Not()}).OnlyEnforceIf(both);
 	}
+	if (in.occupancy_assumptions && !holds.empty()) m.AddAssumptions(holds);
 
 	if (in.min_max) {
 		if (in.length_weight > 0.0) {
@@ -280,6 +286,10 @@ RouteInstanceSolution SolveRouteInstanceCpSat(const RouteInstance& in, const Rou
 	model.Add(sat::NewSatParameters(params));
 	const sat::CpSolverResponse response = sat::SolveCpModel(m.Build(), &model);
 	out.status = sat::CpSolverStatus_Name(response.status());
+	if (in.occupancy_assumptions && response.status() == sat::CpSolverStatus::INFEASIBLE)
+		for (const int var : response.sufficient_assumptions_for_infeasibility())
+			for (size_t k = 0; k < holds.size(); ++k)
+				if (holds[k].index() == var) out.infeasible_conflicts.push_back(static_cast<int>(k));
 	if (response.status() != sat::CpSolverStatus::OPTIMAL && response.status() != sat::CpSolverStatus::FEASIBLE)
 		return out;
 
