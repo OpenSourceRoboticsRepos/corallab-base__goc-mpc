@@ -323,6 +323,16 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		const int su = subgraph.subgraph_id(edge.u), sv = subgraph.subgraph_id(edge.e->to);
 		if (su >= 0 && sv >= 0) in.orderings.push_back({su + 1, sv + 1, separation(edge.u, edge.e->to), false, {}});
 	}
+	// An ordering out of a completed node releases its target: from the
+	// depot (time 0), the separation counted from the completion.
+	for (const auto& [u, done] : options.completed_at) {
+		if (u < 0 || u >= graph.structure.num_nodes() || subgraph.subgraph_id(u) >= 0) continue;
+		for (const auto& edge : graph.structure.neighbors(u)) {
+			const int sv = subgraph.subgraph_id(edge.to);
+			const double after = done + separation(u, edge.to);
+			if (sv >= 0 && after > 0.0) in.orderings.push_back({0, sv + 1, after, false, {}});
+		}
+	}
 	for (const auto& [uv, formula] : graph._conditional_ordering_map) {
 		const int su = subgraph.subgraph_id(uv.first), sv = subgraph.subgraph_id(uv.second);
 		if (su >= 0 && sv >= 0)
@@ -493,6 +503,8 @@ RouteSolution SolveRoutes(const GraphOfConstraints& graph, const InitialGuess& g
 		const std::vector<drake::symbolic::Variable> cond = AddConditionBinaryVars(prog, graph);
 		const Eigen::VectorXi unassigned = Eigen::VectorXi::Constant(graph.num_variables, -1);
 		AddOrderingConstraints(prog, graph, subgraph, t, M, A, unassigned, cond, separation);
+		for (const RouteOrdering& o : in.orderings)
+			if (o.u == 0) prog.AddLinearConstraint(t(o.v) >= o.separation);  // releases
 
 		// Same-agent orderings: when every option visiting u and v (one
 		// coupling group) has one agent at both, that agent travels from u to

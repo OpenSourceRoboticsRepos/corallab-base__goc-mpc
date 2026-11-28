@@ -60,6 +60,10 @@ struct VRPWaypointMPC : public GraphWaypointMPC {
 	// longer applies or its assignment has no feasible guess.
 	bool SolveKeepingRoute(const std::vector<int>& remaining_vertices, const Eigen::VectorXd& x0);
 
+	// Completed nodes and when (seconds, relative to the next solve: <= 0),
+	// for the orderings out of them (RouteSolverOptions::completed_at).
+	void set_completion_times(const std::map<int, double>& completed_at) { _route_solver.completed_at = completed_at; }
+
 	const std::vector<std::vector<int>>& view_routes() const { return _routes; }
 	// The last solve's oracle guess and routing solution (null before any).
 	const InitialGuess* view_initial_guess() const { return _initial_guess ? &*_initial_guess : nullptr; }

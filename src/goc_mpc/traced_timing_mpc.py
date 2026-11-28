@@ -444,6 +444,7 @@ class TracedTimingMPC:
         #: schedules so far, on that clock.
         self._now = 0.0
         self._arrivals = {}
+        self._completed = {}
         #: Why the last `advance` re-solved instead (None: it didn't).
         self.last_advance_failure = None
         if len(fields) != graph.num_agents:
@@ -676,6 +677,7 @@ class TracedTimingMPC:
         # first (this class's original design; see module docstring).
         _parents, agent_nodes, agent_interactions = self.graph.get_agent_paths(
             remaining_vertices, var_assignments, t_by_node)
+        interactions = list(agent_interactions)
 
         agent_segments = []
         agent_offsets = self.graph.agent_col_offsets
@@ -762,7 +764,8 @@ class TracedTimingMPC:
         agent_interactions = GraphOfConstraints.reindex_agent_interactions(
             agent_interactions, agent_dense_node_ids)
         if self.schedule == "prioritized":
-            return self._solve_prioritized(x0, agent_nodes, agent_segments, var_assignments, t_by_node)
+            return self._solve_prioritized(x0, agent_nodes, agent_segments, var_assignments, t_by_node,
+                                           interactions)
         if self.extra_interactions:
             from ._ext.goc_mpc import AgentInteraction
 
@@ -780,18 +783,38 @@ class TracedTimingMPC:
             var_assignments)
         return success
 
-    def _solve_prioritized(self, x0, agent_nodes, agent_segments, var_assignments, t_by_node):
+    def _solve_prioritized(self, x0, agent_nodes, agent_segments, var_assignments, t_by_node, interactions):
+        from ._ext.goc_mpc import AgentInteraction
         from .prioritized import prioritize
 
         graph = self.graph
         offsets = graph.agent_col_offsets
         owned = {int(v) for nodes in agent_nodes for v in nodes}
         min_tau = dict(graph.edge_min_tau_map)
+
+        def separation(u, v):
+            return graph.get_node_dwell(u) + float(min_tau.get((u, v), 0.0))
+
+        # Orderings: the graph's edges (out of every node, done or not) and the
+        # cross-agent ones get_agent_paths resolved (conditional ones too).
         into = {}
-        for u in owned:
+        for u in range(graph.structure.num_nodes):
             for edge in graph.structure.neighbors(u):
                 if edge.label is True and edge.to in owned:
-                    into.setdefault(edge.to, []).append((u, float(min_tau.get((u, edge.to), 0.0))))
+                    into.setdefault(edge.to, []).append((u, separation(u, edge.to)))
+        # Agents meeting at a shared node, and equal-time interactions, arrive together.
+        together = {}
+        for a, nodes in enumerate(agent_nodes):
+            for v in nodes:
+                together.setdefault(int(v), set()).add((a, int(v)))
+        groups = [g for g in together.values() if len(g) > 1]
+        for it in interactions:
+            if it.node_u < 0 or it.node_v < 0:
+                continue
+            if it.type == AgentInteraction.Type.EQUAL and it.agent_i != it.agent_j:
+                groups.append({(it.agent_i, int(it.node_u)), (it.agent_j, int(it.node_v))})
+            elif it.type == AgentInteraction.Type.LESS_THAN and int(it.node_v) in owned:
+                into.setdefault(int(it.node_v), []).append((int(it.node_u), separation(it.node_u, it.node_v)))
         rank = {int(v): k for nodes in agent_nodes for k, v in enumerate(nodes)}
         t_by_node = np.asarray(t_by_node, dtype=float)
         arrival = (lambda v: float(t_by_node[v])) if len(t_by_node) > max(owned, default=-1) else rank.__getitem__
@@ -800,8 +823,9 @@ class TracedTimingMPC:
             x0s, [[int(v) for v in nodes] for nodes in agent_nodes],
             [[np.asarray(goal, dtype=float) for _start, goal in segments] for segments in agent_segments],
             self._traced_by_agent, self.segment_planners, arrival=arrival, into=lambda v: into.get(v, []),
-            dwell=graph.get_node_dwell, agent_gaps=self.agent_gaps, vmax=self.vmax,
-            done=lambda u: self._arrivals[u] - self._now if u in self._arrivals else None,
+            dwell=graph.get_node_dwell, agent_gaps=self.agent_gaps, vmax=self.vmax, together=groups,
+            done=lambda u: (self._completed[u] if u in self._completed
+                            else self._arrivals[u] - self._now if u in self._arrivals else None),
             clear_margin=self.clear_margin, check_dt=self.check_dt, min_dt=self.min_dt)
         self.last_schedule = schedule
         if schedule.blocked is not None:
@@ -835,9 +859,12 @@ class TracedTimingMPC:
         self._v_now = np.concatenate(v_now)
         self._timing.set_dense_solution(wps, vs, deltas, ids, self._var_assignments)
 
-    def set_time(self, t):
-        """The controller's clock now (s): when the schedules' nodes arrive."""
+    def set_time(self, t, completed=None):
+        """The controller's clock now (s), and `completed`: {completed node:
+        when it completed, s before now (<= 0)}, which the orderings out of it
+        count from (else its arrival in an earlier schedule, else now)."""
         self._now = float(t)
+        self._completed = dict(completed or {})
 
     @property
     def keeps_plan(self):

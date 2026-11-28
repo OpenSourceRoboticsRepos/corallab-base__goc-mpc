@@ -54,6 +54,12 @@ struct RouteSolverOptions {
 	// of re-running the oracle with the conflicts CP-SAT found sufficient for
 	// the infeasibility as configuration no-goods, then routing again.
 	int occupancy_no_good_rounds = 0;
+	// Nodes already completed (not in the solve), each with when (seconds,
+	// relative to this solve: <= 0): an ordering u -> v out of one into a
+	// node in the solve still puts t(v) at least u's dwell plus its minimum
+	// time delta after u's completion (a release time). An ordering out of a
+	// completed node not listed is dropped.
+	std::map<int, double> completed_at;
 };
 
 // A condition over the routing's choices, which gates an ordering.

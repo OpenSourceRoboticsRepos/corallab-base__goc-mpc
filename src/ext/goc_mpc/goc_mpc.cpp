@@ -34,6 +34,9 @@ public:
 		using Result = std::tuple<Eigen::VectorXd, Eigen::MatrixXd, Eigen::MatrixXd>;
 		PYBIND11_OVERRIDE_PURE_NAME(Result, ArcTravelTimeModel, "linearize", Linearize, X, Y);
 	}
+	Eigen::VectorXd TravelTime(const Eigen::MatrixXd& X, const Eigen::MatrixXd& Y) const override {
+		PYBIND11_OVERRIDE_NAME(Eigen::VectorXd, ArcTravelTimeModel, "travel_time", TravelTime, X, Y);
+	}
 };
 
 class PyIkSolver : public IkSolver {
@@ -509,7 +512,9 @@ void init_submodule_goc_mpc(py::module_& m) {
 		.def_readonly("upper", &ArcTravelTimeModel::upper)
 		.def_readonly("max_travel_time", &ArcTravelTimeModel::max_travel_time)
 		.def("dim", &ArcTravelTimeModel::dim)
-		.def("linearize", &ArcTravelTimeModel::Linearize, py::arg("X"), py::arg("Y"));
+		.def("linearize", &ArcTravelTimeModel::Linearize, py::arg("X"), py::arg("Y"))
+		// T alone (default: linearize's times); a model may override it to skip the gradients.
+		.def("travel_time", &ArcTravelTimeModel::TravelTime, py::arg("X"), py::arg("Y"));
 
         // Initialization oracles (oracles/): a starting point for a whole
         // waypoint solve, and the IK solvers they use.
@@ -570,7 +575,8 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_readwrite("fix_to_start", &RouteSolverOptions::fix_to_start)
                 .def_readwrite("occupancy_margin", &RouteSolverOptions::occupancy_margin)
                 .def_readwrite("occupancy_until_next", &RouteSolverOptions::occupancy_until_next)
-                .def_readwrite("occupancy_no_good_rounds", &RouteSolverOptions::occupancy_no_good_rounds);
+                .def_readwrite("occupancy_no_good_rounds", &RouteSolverOptions::occupancy_no_good_rounds)
+                .def_readwrite("completed_at", &RouteSolverOptions::completed_at);
         py::class_<OccupancyOrder>(goc_mpc, "OccupancyOrder")
                 .def_readonly("first_agent", &OccupancyOrder::first_agent)
                 .def_readonly("first_node", &OccupancyOrder::first_node)
@@ -837,7 +843,10 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def("view_excluded_nodes", &VRPWaypointMPC::view_excluded_nodes)
                 // As solve, keeping the last successful solve's routing (False: it no longer applies).
                 .def("solve_keeping_route", &VRPWaypointMPC::SolveKeepingRoute, py::arg("remaining_vertices"),
-                     py::arg("x0"));
+                     py::arg("x0"))
+                // Completed nodes and when (s, relative to the next solve: <= 0): the orderings out of them
+                // release their targets (RouteSolverOptions.completed_at).
+                .def("set_completion_times", &VRPWaypointMPC::set_completion_times, py::arg("completed_at"));
 
         py::class_<LocalSolveRecord>(goc_mpc, "LocalSolveRecord")
                 .def_readonly("success", &LocalSolveRecord::success)

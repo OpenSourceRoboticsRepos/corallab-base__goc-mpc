@@ -436,6 +436,9 @@ class GraphOfConstraintsMPC():
         # step()'s combined total.
         self.last_cycle_solve_times = {}
         self.completed_phases = set()
+        #: When each node completed (the controller's clock); only completed
+        #: nodes' entries are read.
+        self.node_completion_times = {}
         self.remaining_phases = list(range(graph.structure.num_nodes))
         # Nominal end-effector -> held-point transform for each currently
         # active hold (see _maybe_start_holds/_hold_violated), keyed by
@@ -531,6 +534,8 @@ class GraphOfConstraintsMPC():
         if (self.solve_for_waypoints_once and self.last_cycle_waypoints is not None):
             return True
         else:
+            if hasattr(self.waypoint_mpc, "set_completion_times"):
+                self.waypoint_mpc.set_completion_times(self._completed_since())
             success = self.waypoint_mpc.solve(self.remaining_phases, x)
             self.last_cycle_waypoints = self.waypoint_mpc.view_waypoints()
             return success
@@ -584,8 +589,15 @@ class GraphOfConstraintsMPC():
             return 1, f"object {obj} moved {object_dev:.3g}"
         return 0, "on plan"
 
+    def _completed_since(self) -> dict:
+        """{completed node: when it completed, in s before now (<= 0)}."""
+        return {node: float(self.node_completion_times[node]) - self.last_cycle_time
+                for node in self.completed_phases if node in self.node_completion_times}
+
     def _solve_for_waypoints_by_tier(self, x) -> bool:
         tier, reason = self._choose_tier(x)
+        if hasattr(self.waypoint_mpc, "set_completion_times"):
+            self.waypoint_mpc.set_completion_times(self._completed_since())
         if tier == 0:
             self.last_cycle_tier = (0, reason)
             return True
@@ -606,6 +618,8 @@ class GraphOfConstraintsMPC():
     def pass_node(self, node: int, assignments: np.ndarray):
         logger.info("Completed %s", self.graph.get_node_name(node))
         self.completed_phases |= {node}
+        self.node_completion_times[node] = (self.last_cycle_time if getattr(self, "_poll_time", None) is None
+                                            else self._poll_time)
         self.remaining_phases.remove(node)
         self.last_grasp_commands.extend(self.graph.get_grasp_changes(node, assignments))
 
@@ -725,6 +739,8 @@ class GraphOfConstraintsMPC():
         plan dwells at the node) calls it directly."""
         logger.info("Completed %s", self.graph.get_node_name(node))
         self.completed_phases |= {node}
+        self.node_completion_times[node] = (self.last_cycle_time if getattr(self, "_poll_time", None) is None
+                                            else self._poll_time)
         self.remaining_phases.remove(node)
         self.last_grasp_commands.extend(
             self.graph.get_grasp_changes(node, self.waypoint_mpc.view_assignments()))
@@ -750,7 +766,7 @@ class GraphOfConstraintsMPC():
                     self.remaining_phases.remove(other)
                     self._maybe_end_holds(other)
 
-    def poll(self, x) -> tuple[bool, bool]:
+    def poll(self, x, t=None) -> tuple[bool, bool]:
         """Cheap, solve-free progression/backtracking check against the
         LIVE state `x`: completes any currently-frontier node whose phi is
         already satisfied (`_check_progression`) and reopens any node
@@ -801,7 +817,11 @@ class GraphOfConstraintsMPC():
         `step()` call, same as the old inline check did -- nothing to
         backtrack/progress against yet (`last_cycle_var_assignments` is
         `None` until a waypoint solve has actually run).
+
+        `t`: the time of `x`, recorded as the completion time of any node it
+        completes (default: the last `step()`'s).
         """
+        self._poll_time = t
         if self.last_cycle_var_assignments is None:
             return False, False
         backtracked = self._backtrack(x)
@@ -863,7 +883,7 @@ class GraphOfConstraintsMPC():
         on_plan = (len(self.remaining_phases) > 0 and self.replan is not None and self.last_cycle_tier is not None
                    and self.last_cycle_tier[0] == 0 and self._has_prior_spline)
         if hasattr(self.timing_mpc, "set_time"):
-            self.timing_mpc.set_time(self.last_cycle_time)
+            self.timing_mpc.set_time(self.last_cycle_time, self._completed_since())
         # A timing solver that keeps its plan (`keeps_plan`, e.g. TracedTimingMPC's
         # prioritized schedule) continues it while the plan stands.
         if on_plan and getattr(self.timing_mpc, "keeps_plan", False):
@@ -1110,6 +1130,7 @@ class GraphOfConstraintsMPC():
         self._prev_spline_time = 0.0
         self._has_prior_spline = False
         self.remaining_phases = list(range(self.graph.structure.num_nodes))
+        self.node_completion_times = {}
         self._hold_nominal_offsets = {}
         self.last_cycle_tier = None
         self._unplanned_change = None

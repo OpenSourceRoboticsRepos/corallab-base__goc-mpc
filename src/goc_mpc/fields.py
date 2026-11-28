@@ -44,13 +44,15 @@ class FieldTravelTimeModel(ArcTravelTimeModel):
     is `headroom` times the largest time over `n_samples` random pairs in the
     domain.
 
-    Arcs reach the field in batches of exactly `batch_size` pairs (padded,
-    or split), so a field compiled per batch size (`ntfields`' "compile"
-    backend) compiles once, here at construction, not once per arc count
-    the solves happen to produce."""
+    Arcs reach the field in batches of one of `batch_sizes` pairs: the
+    smallest that holds them (padded), or the largest, repeated. A field
+    compiled per batch size (`ntfields`' "compile" backend) compiles each
+    once, here at construction, not once per arc count the solves happen to
+    produce. `travel_time` evaluates the times alone, without the gradients
+    `linearize` also computes."""
 
     def __init__(self, agent_field: AgentField, *, n_samples: int = 4096, headroom: float = 2.0, seed: int = 0,
-                 batch_size: int = 64):
+                 batch_sizes: Sequence[int] = (64, 512, 4096)):
         import torch
 
         field = agent_field.field
@@ -64,31 +66,55 @@ class FieldTravelTimeModel(ArcTravelTimeModel):
         t_max = float(field.travel_time(pairs[:, 0], pairs[:, 1]).max()) * scale
         super().__init__(bounds[:, 0].numpy() * scale + offset, bounds[:, 1].numpy() * scale + offset,
                          headroom * t_max)
-        self._field, self._offset, self._scale, self._batch_size = field, offset, scale, batch_size
+        self._field, self._offset, self._scale = field, offset, scale
+        self._batch_sizes = tuple(sorted(int(b) for b in batch_sizes))
         mid = (self.lower + self.upper) / 2.0
+        for b in self._batch_sizes:
+            self.travel_time(np.repeat(mid[None], b, axis=0), np.repeat(mid[None], b, axis=0))
         self.linearize(mid[None], mid[None])
 
-    def linearize(self, X, Y):
+    def _batches(self, n):
+        """(start, batch size) per batch covering n arcs."""
+        out, k, largest = [], 0, self._batch_sizes[-1]
+        while k < n:
+            left = n - k
+            b = next((b for b in self._batch_sizes if b >= left), largest)
+            out.append((k, b))
+            k += b
+        return out
+
+    def _evaluate(self, X, Y, gradients: bool):
         import torch
 
         X, Y = np.asarray(X, dtype=float), np.asarray(Y, dtype=float)
-        n, b = X.shape[0], self._batch_size
-        if n == 0:
-            return np.zeros(0), np.zeros((0, self.dim())), np.zeros((0, self.dim()))
-        n_pad = -(-n // b) * b
+        n = X.shape[0]
+        batches = self._batches(n)
+        n_pad = batches[-1][0] + batches[-1][1] if batches else 0
         rows = np.minimum(np.arange(n_pad), n - 1)  # padding repeats the last pair
         device = self._field.device
         to_field = lambda q: torch.as_tensor((q[rows] - self._offset) / self._scale,
                                              dtype=torch.float32, device=device)
         q_s, q_g = to_field(X), to_field(Y)
         t, g_s, g_g = [], [], []
-        for k in range(0, n_pad, b):
+        for k, b in batches:
             t.append(self._field.travel_time(q_s[k:k + b], q_g[k:k + b]))
-            gs, gg = self._field.gradient(q_s[k:k + b], q_g[k:k + b])
-            g_s.append(gs)
-            g_g.append(gg)
+            if gradients:
+                gs, gg = self._field.gradient(q_s[k:k + b], q_g[k:k + b])
+                g_s.append(gs)
+                g_g.append(gg)
         as_np = lambda parts: torch.cat(parts)[:n].detach().cpu().double().numpy()
-        return as_np(t) * self._scale, as_np(g_s), as_np(g_g)
+        return as_np(t) * self._scale, (as_np(g_s), as_np(g_g)) if gradients else None
+
+    def travel_time(self, X, Y):
+        if np.asarray(X).shape[0] == 0:
+            return np.zeros(0)
+        return self._evaluate(X, Y, gradients=False)[0]
+
+    def linearize(self, X, Y):
+        if np.asarray(X).shape[0] == 0:
+            return np.zeros(0), np.zeros((0, self.dim())), np.zeros((0, self.dim()))
+        t, (g_s, g_g) = self._evaluate(X, Y, gradients=True)
+        return t, g_s, g_g
 
 
 class L2TravelTimeModel(ArcTravelTimeModel):

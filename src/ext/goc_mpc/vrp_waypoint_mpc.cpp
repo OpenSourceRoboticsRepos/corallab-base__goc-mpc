@@ -70,7 +70,7 @@ bool VRPWaypointMPC::SolveImpl(const std::vector<int>& remaining_vertices, const
 							"VRPWaypointMPC: agent {}'s configuration lies outside its travel-time "
 							"model's domain",
 							j));
-			return std::get<0>(model.Linearize(from.leftCols(m), to.leftCols(m)));
+			return model.TravelTime(from.leftCols(m), to.leftCols(m));
 		};
 	}
 	// Alternative groups with two or more members still remaining: plan with
