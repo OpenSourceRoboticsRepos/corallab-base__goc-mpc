@@ -1,4 +1,5 @@
 #include "collision_checker.hpp"
+#include <cmath>
 
 #include <Eigen/Geometry>
 
@@ -229,6 +230,75 @@ std::vector<CollisionResult> VampCollisionChecker::CheckBatch(const GraphOfConst
 						     ball >= 0 ? other_name(ball) : names[i])};
 	}
 	return results;
+}
+
+Eigen::VectorXd CollisionChecker::PairedGaps(const GraphOfConstraints& graph, int agent,
+					     const Eigen::MatrixXd& configurations, int other,
+					     const Eigen::MatrixXd& other_configurations) const {
+	if (configurations.rows() != other_configurations.rows())
+		throw std::invalid_argument("PairedGaps: the two agents' configurations differ in count");
+	Eigen::VectorXd gaps(configurations.rows());
+	for (Eigen::Index k = 0; k < configurations.rows(); ++k)
+		gaps(k) = AgentGaps(graph, agent, {configurations.row(k).transpose()}, other,
+				    {other_configurations.row(k).transpose()})(0, 0);
+	return gaps;
+}
+
+std::vector<std::array<double, 4>> VampCollisionChecker::WorldSpheres(const GraphOfConstraints& graph, int agent,
+								       const Eigen::MatrixXd& configurations,
+								       int* per_row) const {
+	std::vector<std::array<double, 4>> out;
+	if (_robots.contains(agent)) {
+		const Placed& placed = Place(graph, agent);
+		const int d = placed.robot->dimension();
+		std::vector<float> q(configurations.rows() * d);
+		for (Eigen::Index k = 0; k < configurations.rows(); ++k)
+			for (int j = 0; j < d; ++j) q[k * d + j] = static_cast<float>(configurations(k, j));
+		const auto base = placed.robot->SpheresBatch(q);
+		// p_world = R^T (p_base - t), base_from_world being p -> R p + t.
+		const VampFrame& f = *placed.base_from_world;
+		out.reserve(base.size());
+		for (const auto& s : base) {
+			const double x = s[0] - f.translation[0], y = s[1] - f.translation[1], z = s[2] - f.translation[2];
+			out.push_back({f.rotation[0] * x + f.rotation[3] * y + f.rotation[6] * z,
+				       f.rotation[1] * x + f.rotation[4] * y + f.rotation[7] * z,
+				       f.rotation[2] * x + f.rotation[5] * y + f.rotation[8] * z, s[3]});
+		}
+		*per_row = placed.robot->num_spheres();
+		return out;
+	}
+	*per_row = -1;
+	for (Eigen::Index k = 0; k < configurations.rows(); ++k) {
+		const auto spheres = Spheres(graph, agent, configurations.row(k).transpose());
+		if (*per_row < 0) *per_row = static_cast<int>(spheres.size());
+		for (const Sphere& s : spheres) out.push_back({s.center(0), s.center(1), s.center(2), s.radius});
+	}
+	if (*per_row < 0) *per_row = 0;
+	return out;
+}
+
+Eigen::VectorXd VampCollisionChecker::PairedGaps(const GraphOfConstraints& graph, int agent,
+						 const Eigen::MatrixXd& configurations, int other,
+						 const Eigen::MatrixXd& other_configurations) const {
+	if (configurations.rows() != other_configurations.rows())
+		throw std::invalid_argument("PairedGaps: the two agents' configurations differ in count");
+	int na = 0, nb = 0;
+	const auto A = WorldSpheres(graph, agent, configurations, &na);
+	const auto B = WorldSpheres(graph, other, other_configurations, &nb);
+	Eigen::VectorXd gaps = Eigen::VectorXd::Constant(configurations.rows(), std::numeric_limits<double>::infinity());
+	for (Eigen::Index k = 0; k < configurations.rows(); ++k) {
+		double gap = std::numeric_limits<double>::infinity();
+		for (int i = 0; i < na; ++i) {
+			const auto& s = A[k * na + i];
+			for (int j = 0; j < nb; ++j) {
+				const auto& t = B[k * nb + j];
+				const double dx = s[0] - t[0], dy = s[1] - t[1], dz = s[2] - t[2];
+				gap = std::min(gap, std::sqrt(dx * dx + dy * dy + dz * dz) - s[3] - t[3]);
+			}
+		}
+		gaps(k) = gap - 2 * _inflation;
+	}
+	return gaps;
 }
 
 Eigen::MatrixXd VampCollisionChecker::AgentGaps(const GraphOfConstraints& graph, int agent,

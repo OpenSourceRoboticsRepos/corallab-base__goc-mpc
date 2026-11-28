@@ -188,6 +188,31 @@ public:
 		return spheres;
 	}
 
+	int num_spheres() const override { return static_cast<int>(Robot::n_spheres); }
+
+	std::vector<std::array<float, 4>> SpheresBatch(const std::vector<float>& configurations) const override {
+		const std::size_t d = Robot::dimension, n = configurations.size() / d, S = Robot::n_spheres;
+		std::vector<std::array<float, 4>> spheres(n * S);
+		for (std::size_t begin = 0; begin < n; begin += kLanes) {
+			// One configuration per lane; a short last chunk repeats its last.
+			Block block;
+			for (std::size_t j = 0; j < d; ++j) {
+				alignas(Lanes::S::Alignment) std::array<float, kLanes> lane;
+				for (std::size_t k = 0; k < kLanes; ++k) lane[k] = configurations[std::min(begin + k, n - 1) * d + j];
+				block[j] = Lanes(lane.data(), true);
+			}
+			typename Robot::template Spheres<kLanes> out;
+			Robot::template sphere_fk<kLanes>(block, out);
+			for (std::size_t i = 0; i < S; ++i) {
+				const auto x = out.x[i].to_array(), y = out.y[i].to_array(), z = out.z[i].to_array(),
+					   r = out.r[i].to_array();
+				for (std::size_t k = 0; k < kLanes && begin + k < n; ++k)
+					spheres[(begin + k) * S + i] = {x[k], y[k], z[k], r[k]};
+			}
+		}
+		return spheres;
+	}
+
 	std::vector<Result> Check(const VampEnvironment& environment, const std::vector<std::array<float, 4>>& balls,
 				  const std::vector<float>& configurations, bool explain) const override {
 		const auto& env = *static_cast<const vamp::collision::Environment<Lanes>*>(KernelEnvironment(environment));

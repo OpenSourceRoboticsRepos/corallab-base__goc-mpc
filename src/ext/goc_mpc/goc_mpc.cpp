@@ -698,7 +698,9 @@ void init_submodule_goc_mpc(py::module_& m) {
         py::class_<CollisionChecker, PyCollisionChecker, std::shared_ptr<CollisionChecker>>(goc_mpc, "CollisionChecker")
                 .def(py::init<>())
                 .def("check_batch", &CollisionChecker::CheckBatch, py::arg("graph"), py::arg("agent"),
-                     py::arg("configurations"), py::arg("scene"));
+                     py::arg("configurations"), py::arg("scene"))
+                .def("paired_gaps", &CollisionChecker::PairedGaps, py::arg("graph"), py::arg("agent"),
+                     py::arg("configurations"), py::arg("other"), py::arg("other_configurations"));
         py::class_<VampCollisionChecker, CollisionChecker, std::shared_ptr<VampCollisionChecker>>(
                 goc_mpc, "VampCollisionChecker")
                 // robots: agent -> compiled VAMP robot (robot_names()). explain:

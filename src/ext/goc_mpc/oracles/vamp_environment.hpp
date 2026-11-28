@@ -67,6 +67,10 @@ public:
 	virtual int dimension() const = 0;
 	// (x, y, z, r) of every sphere at q, in the base frame.
 	virtual std::vector<std::array<float, 4>> Spheres(const std::vector<float>& q) const = 0;
+	virtual int num_spheres() const = 0;
+	// Spheres() of every configuration of `configurations` (row-major,
+	// dimension() per row), num_spheres() per configuration in order.
+	virtual std::vector<std::array<float, 4>> SpheresBatch(const std::vector<float>& configurations) const = 0;
 
 	struct Result {
 		bool free = true;

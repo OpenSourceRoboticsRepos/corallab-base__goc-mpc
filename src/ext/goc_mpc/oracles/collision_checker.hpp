@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include <Eigen/Core>
 
 #include <map>
@@ -47,6 +49,12 @@ public:
 	virtual Eigen::MatrixXd AgentGaps(const GraphOfConstraints& graph, int agent,
 					  const std::vector<Eigen::VectorXd>& configurations, int other,
 					  const std::vector<Eigen::VectorXd>& other_configurations) const;
+
+	// Per row k: the smallest gap between `agent`'s spheres at
+	// configurations.row(k) and `other`'s at other_configurations.row(k)
+	// (configurations at the same instants). By default AgentGaps per row.
+	virtual Eigen::VectorXd PairedGaps(const GraphOfConstraints& graph, int agent, const Eigen::MatrixXd& configurations,
+					   int other, const Eigen::MatrixXd& other_configurations) const;
 };
 
 class VampEnvironment;
@@ -83,6 +91,10 @@ public:
 	Eigen::MatrixXd AgentGaps(const GraphOfConstraints& graph, int agent,
 				  const std::vector<Eigen::VectorXd>& configurations, int other,
 				  const std::vector<Eigen::VectorXd>& other_configurations) const override;
+	// An agent with a VAMP robot's spheres from its kernel's batched sphere
+	// forward kinematics; grown by `inflation`, as AgentGaps.
+	Eigen::VectorXd PairedGaps(const GraphOfConstraints& graph, int agent, const Eigen::MatrixXd& configurations,
+				   int other, const Eigen::MatrixXd& other_configurations) const override;
 
 	double inflation() const { return _inflation; }
 	const std::map<int, std::string>& robots() const { return _robots; }
@@ -104,6 +116,10 @@ private:
 		std::vector<int> spec_index;
 	};
 	std::vector<Sphere> Spheres(const GraphOfConstraints& graph, int agent, const Eigen::VectorXd& q) const;
+	// World-frame (x, y, z, r) of every sphere of `agent` at each row of
+	// `configurations`, row-major: the same count per row.
+	std::vector<std::array<double, 4>> WorldSpheres(const GraphOfConstraints& graph, int agent,
+							const Eigen::MatrixXd& configurations, int* per_row) const;
 	const Placed& Place(const GraphOfConstraints& graph, int agent) const;
 
 	struct Shapes;
