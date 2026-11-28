@@ -572,6 +572,8 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_readwrite("workers", &RouteSolverOptions::workers)
                 .def_readwrite("deterministic", &RouteSolverOptions::deterministic)
                 .def_readwrite("seed", &RouteSolverOptions::seed)
+                .def_readwrite("time_resolution", &RouteSolverOptions::time_resolution)
+                .def_readwrite("bound_constraints", &RouteSolverOptions::bound_constraints)
                 .def_readwrite("fix_to_start", &RouteSolverOptions::fix_to_start)
                 .def_readwrite("occupancy_margin", &RouteSolverOptions::occupancy_margin)
                 .def_readwrite("occupancy_until_next", &RouteSolverOptions::occupancy_until_next)

@@ -101,8 +101,8 @@ RouteInstanceSolution SolveRouteInstanceCpSat(const RouteInstance& in, const Rou
 	RouteInstanceSolution out;
 	out.solver = "CP-SAT";
 	const int n_A = in.n_agents, n_N = in.n_routing, sink = n_N - 1, F = static_cast<int>(in.option_group.size());
-	// Times in min_step ticks.
-	const double scale = 1.0 / in.min_step;
+	// Times in ticks of time_resolution (at least min_step).
+	const double scale = 1.0 / std::max(in.min_step, options.time_resolution);
 	auto ticks = [&](double x) { return static_cast<int64_t>(std::llround(x * scale)); };
 
 	Builder b(in);
@@ -159,15 +159,21 @@ RouteInstanceSolution SolveRouteInstanceCpSat(const RouteInstance& in, const Rou
 			for (int ri : {arc.a, arc.b})
 				if (!circuit_node.contains(ri)) circuit_node.emplace(ri, static_cast<int>(circuit_node.size()) - 1);
 		sat::CircuitConstraint circuit = m.AddCircuitConstraint();
+		// The route's time, and per stop its arcs in and out (bound_constraints).
+		sat::LinearExpr route_time;
+		std::map<int, std::vector<sat::BoolVar>> arcs_in, arcs_out;
 		for (const RouteArc& arc : in.arcs[j]) {
 			const sat::BoolVar lit = m.NewBoolVar();
 			z[j].push_back(lit);
 			circuit.AddArc(circuit_node.at(arc.a), circuit_node.at(arc.b), lit);
 			if (arc.b == sink) last[j].emplace(arc.a, lit);
 			else next[j][arc.a].push_back({arc.b, lit});
-			m.AddGreaterOrEqual(t[arc.b], t[arc.a] + std::max<int64_t>(arc.b == sink ? 0 : 1,
-										  ticks(in.step(arc.a, arc.b, arc.length))))
-				.OnlyEnforceIf(lit);
+			const int64_t duration =
+				std::max<int64_t>(arc.b == sink ? 0 : 1, ticks(in.step(arc.a, arc.b, arc.length)));
+			m.AddGreaterOrEqual(t[arc.b], t[arc.a] + duration).OnlyEnforceIf(lit);
+			route_time += sat::LinearExpr::Term(lit, duration);
+			arcs_out[arc.a].push_back(lit);
+			arcs_in[arc.b].push_back(lit);
 			if (arc.b != sink) {
 				total += sat::LinearExpr::Term(lit, ticks(arc.length));
 			}
@@ -177,6 +183,19 @@ RouteInstanceSolution SolveRouteInstanceCpSat(const RouteInstance& in, const Rou
 			visits[j].emplace(ri, visit);
 			if (circuit_node.contains(ri)) circuit.AddArc(circuit_node.at(ri), circuit_node.at(ri), visit.Not());
 			else if (!visiting[ri].empty()) m.AddBoolAnd({visit.Not()});
+		}
+		// Redundant: the circuit as linear degree constraints (a stop visited
+		// has one arc in and one out), the makespan at least the route's time
+		// and each visited stop's time plus its dwell.
+		if (options.bound_constraints) {
+			m.AddLessOrEqual(route_time, t[sink]);
+			for (int ri = 1; ri < sink; ++ri) {
+				if (!circuit_node.contains(ri) || visiting[ri].empty()) continue;
+				const sat::BoolVar visit = visits[j].at(ri);
+				m.AddEquality(sat::LinearExpr::Sum(arcs_in[ri]), visit);
+				m.AddEquality(sat::LinearExpr::Sum(arcs_out[ri]), visit);
+				m.AddGreaterOrEqual(t[sink], t[ri] + ticks(in.dwell[ri])).OnlyEnforceIf(visit);
+			}
 		}
 	}
 

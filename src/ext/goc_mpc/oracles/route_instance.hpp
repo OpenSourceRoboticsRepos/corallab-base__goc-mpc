@@ -33,6 +33,14 @@ struct RouteSolverOptions {
 	// instances.
 	bool deterministic = false;
 	int seed = 0;
+	// CP-SAT: the seconds per tick of its integer times (at least the
+	// instance's min_step). The returned times are recomputed exactly from
+	// the routes; coarser ticks only round the arc durations the search uses.
+	double time_resolution = 0.05;
+	// CP-SAT: redundant linear constraints bounding the makespan (each
+	// agent's route time, each visited node's time plus its dwell), which
+	// give the search a lower bound.
+	bool bound_constraints = true;
 	// Keep the previous solution's routing (SolveRoutes' `previous`): every
 	// group's option and every agent's route are fixed to it, leaving only
 	// the times; the solve fails when it doesn't apply in full. CP-SAT only.
