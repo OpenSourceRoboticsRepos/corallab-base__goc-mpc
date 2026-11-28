@@ -1979,7 +1979,7 @@ private:
 	}
 
 	// A local solution's rows hold to within this.
-	static constexpr double kLocalTol = 1e-8;
+	static constexpr double kLocalTol = 1e-6;
 
 	// Step 3: one choice; false when nothing is entangled or it failed.
 	bool ChooseOne() {
