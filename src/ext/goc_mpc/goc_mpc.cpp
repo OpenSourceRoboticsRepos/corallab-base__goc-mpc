@@ -2,6 +2,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/eigen.h>
 #include <pybind11/stl.h>
+#include <pybind11/functional.h>
 
 #include <drake/bindings/pydrake/symbolic_types_pybind.h>
 #include <fmt/format.h>
@@ -19,6 +20,7 @@
 #include "oracles/variable_couplings.hpp"
 #include "oracles/vamp_environment.hpp"
 #include "graph_timing_mpc.hpp"
+#include "prioritized_schedule.hpp"
 #include "graph_short_path_mpc.hpp"
 #include "repulsive_refiner.hpp"
 #include "spacetime_repulsion.hpp"
@@ -712,6 +714,43 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def_property_readonly("explain", &VampCollisionChecker::explain)
                 .def_property_readonly("robots", &VampCollisionChecker::robots)
                 .def_static("robot_names", &VampRobot::Names);
+        py::class_<ScheduleKnot>(goc_mpc, "ScheduleKnot")
+                .def_readonly("t", &ScheduleKnot::t)
+                .def_readonly("q", &ScheduleKnot::q)
+                .def_readonly("v", &ScheduleKnot::v)
+                .def_readonly("node", &ScheduleKnot::node);
+        py::class_<ScheduledMotion>(goc_mpc, "ScheduledMotion")
+                .def_readonly("agent", &ScheduledMotion::agent)
+                .def_readonly("node", &ScheduledMotion::node)
+                .def_readonly("start", &ScheduledMotion::start)
+                .def_readonly("end", &ScheduledMotion::end)
+                .def_readonly("kind", &ScheduledMotion::kind);
+        py::class_<PrioritizedScheduleResult>(goc_mpc, "PrioritizedScheduleResult")
+                .def_readonly("knots", &PrioritizedScheduleResult::knots)
+                .def_readonly("motions", &PrioritizedScheduleResult::motions)
+                .def_readonly("blocked", &PrioritizedScheduleResult::blocked);
+        // The prioritized schedule (prioritized_schedule.hpp); goc_mpc.prioritized.prioritize wraps it.
+        goc_mpc.def(
+                "prioritized_schedule",
+                [](std::vector<Eigen::VectorXd> x0s, std::vector<std::vector<int>> agent_nodes,
+                   std::vector<std::vector<Eigen::VectorXd>> goals,
+                   std::vector<std::vector<std::optional<Eigen::MatrixXd>>> free_paths, std::map<int, double> arrival,
+                   std::map<int, std::vector<std::pair<int, double>>> into, std::map<int, double> dwell,
+                   std::vector<std::vector<std::pair<int, int>>> together, std::map<int, double> done,
+                   const GraphOfConstraints& graph, const CollisionChecker& checker, PlanAround plan_around,
+                   ClearAround clear_around, double vmax, double clear_margin, double check_dt, double min_dt,
+                   double sync_window, double blend, double min_hold) {
+                        PrioritizedProblem problem{std::move(x0s),   std::move(agent_nodes), std::move(goals),
+                                                   std::move(free_paths), std::move(arrival), std::move(into),
+                                                   std::move(dwell), std::move(together),  std::move(done)};
+                        return PrioritizedSchedule(problem, graph, checker, plan_around, clear_around,
+                                                   {vmax, clear_margin, check_dt, min_dt, sync_window, blend, min_hold});
+                },
+                py::arg("x0s"), py::arg("agent_nodes"), py::arg("goals"), py::arg("free_paths"), py::arg("arrival"),
+                py::arg("into"), py::arg("dwell"), py::arg("together"), py::arg("done"), py::arg("graph"),
+                py::arg("checker"), py::arg("plan_around"), py::arg("clear_around"), py::arg("vmax") = 1.0,
+                py::arg("clear_margin") = 0.01, py::arg("check_dt") = 0.02, py::arg("min_dt") = 0.02,
+                py::arg("sync_window") = 1.0, py::arg("blend") = 1e-4, py::arg("min_hold") = 0.0);
         py::enum_<LocalNLPSolver>(goc_mpc, "LocalNLPSolver")
                 .value("kPenalizedLM", LocalNLPSolver::kPenalizedLM)
                 .value("kProxQPLM", LocalNLPSolver::kProxQPLM)

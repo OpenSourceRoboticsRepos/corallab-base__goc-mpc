@@ -46,10 +46,11 @@ from its nearest point on, starting at the current position.
 With `schedule="prioritized"`, the segments are not timed by the QP: they
 are planned (each agent's in one batch, every segment) and committed one
 motion at a time by `goc_mpc.prioritized.prioritize` (see its docstring),
-each concurrent where it stays clear of the agents' motions committed
-before it (`agent_gaps`) and the scene (the planner's `motions_valid`),
-else with the others parked (the planner's `plan_batch(..., parked=...)`),
-and timed under `vmax`; the result is stored as the solution
+each timed as a polyline under `vmax` and concurrent where it stays clear
+of the agents' motions committed before it (`collision_checker`'s
+`paired_gaps`), else with the others parked (the planner's
+`motions_valid(..., parked=...)` / `plan_batch(..., parked=...)`); the
+result is stored as the solution
 (`GraphTimingMPC.set_dense_solution`). The schedule is kept: `advance`
 continues it (GraphOfConstraintsMPC does on cycles whose plan stands, under
 a `ReplanPolicy`), each later solve schedules anew from the current state,
@@ -417,24 +418,31 @@ class TracedTimingMPC:
             path_endpoint_tolerance: float = 1e-4,
             # "dense": the timing QP through the planned paths.
             # "prioritized": the prioritized schedule (see the module
-            # docstring), with `agent_gaps(a, Qa, b, Qb)` (per sample the
-            # least gap between agent a at configurations Qa and b at Qb),
-            # each joint under `vmax`, the agents `clear_margin` apart at
-            # every `check_dt`, and every knot interval at least `min_dt`.
+            # docstring), with `collision_checker` (a goc-mpc
+            # `CollisionChecker`, e.g. the waypoint oracle's
+            # `VampCollisionChecker`) keeping the agents `clear_margin` apart
+            # at every `check_dt`, each joint under `vmax`, and a motion's
+            # start at least `min_dt` after its arm's previous arrival
+            # unless right at it; each agent stays at every node it reaches
+            # at least `min_hold` s (its dwell if longer), e.g. a control
+            # step so the controller's completion check sees it there.
             schedule: str = "dense",
-            agent_gaps: Callable | None = None,
+            collision_checker=None,
             vmax: float = 1.0,
             clear_margin: float = 0.01,
             check_dt: float = 0.02,
             min_dt: float = 0.02,
+            min_hold: float = 0.0,
     ):
         if schedule not in ("dense", "prioritized"):
             raise ValueError(f"schedule must be 'dense' or 'prioritized', not {schedule!r}")
-        if schedule == "prioritized" and (agent_gaps is None or planned_segments is not None):
-            raise ValueError("schedule='prioritized' needs agent_gaps and plans every segment (planned_segments=None)")
+        if schedule == "prioritized" and (collision_checker is None or planned_segments is not None):
+            raise ValueError("schedule='prioritized' needs a collision_checker and plans every segment "
+                             "(planned_segments=None)")
         self.schedule = schedule
-        self.agent_gaps = agent_gaps
+        self.collision_checker = collision_checker
         self.vmax, self.clear_margin, self.check_dt, self.min_dt = vmax, clear_margin, check_dt, min_dt
+        self.min_hold = min_hold
         #: The last prioritized schedule (`goc_mpc.prioritized.Schedule`), and
         #: how far into it the solution is (s).
         self.last_schedule = None
@@ -817,16 +825,24 @@ class TracedTimingMPC:
                 into.setdefault(int(it.node_v), []).append((int(it.node_u), separation(it.node_u, it.node_v)))
         rank = {int(v): k for nodes in agent_nodes for k, v in enumerate(nodes)}
         t_by_node = np.asarray(t_by_node, dtype=float)
-        arrival = (lambda v: float(t_by_node[v])) if len(t_by_node) > max(owned, default=-1) else rank.__getitem__
+        arrival = ({v: float(t_by_node[v]) for v in owned} if len(t_by_node) > max(owned, default=-1)
+                   else {v: float(k) for v, k in rank.items()})
+        done = {}
+        for us in into.values():
+            for u, _sep in us:
+                if u not in owned:
+                    when = (self._completed[u] if u in self._completed
+                            else self._arrivals[u] - self._now if u in self._arrivals else None)
+                    if when is not None:
+                        done[u] = float(when)
         x0s = [np.asarray(x0[offsets[i]:offsets[i + 1]], dtype=float) for i in range(graph.num_agents)]
         schedule = prioritize(
             x0s, [[int(v) for v in nodes] for nodes in agent_nodes],
             [[np.asarray(goal, dtype=float) for _start, goal in segments] for segments in agent_segments],
-            self._traced_by_agent, self.segment_planners, arrival=arrival, into=lambda v: into.get(v, []),
-            dwell=graph.get_node_dwell, agent_gaps=self.agent_gaps, vmax=self.vmax, together=groups,
-            done=lambda u: (self._completed[u] if u in self._completed
-                            else self._arrivals[u] - self._now if u in self._arrivals else None),
-            clear_margin=self.clear_margin, check_dt=self.check_dt, min_dt=self.min_dt)
+            self._traced_by_agent, self.segment_planners, graph=graph, checker=self.collision_checker,
+            arrival=arrival, into=into, dwell={v: graph.get_node_dwell(v) for v in owned}, vmax=self.vmax,
+            together=groups, done=done, clear_margin=self.clear_margin, check_dt=self.check_dt,
+            min_dt=self.min_dt, min_hold=self.min_hold)
         self.last_schedule = schedule
         if schedule.blocked is not None:
             print(f"TracedTimingMPC: no prioritized schedule: {schedule.blocked}")
