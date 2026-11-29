@@ -17,6 +17,7 @@
 #include "oracles/propagation_oracle.hpp"
 #include "oracles/route_solver.hpp"
 #include "oracles/ur_analytic_ik.hpp"
+#include "oracles/panda_analytic_ik.hpp"
 #include "oracles/variable_couplings.hpp"
 #include "oracles/vamp_environment.hpp"
 #include "graph_timing_mpc.hpp"
@@ -822,6 +823,35 @@ void init_submodule_goc_mpc(py::module_& m) {
                 .def("solve", py::overload_cast<const IkRequest&>(&UrAnalyticIK::Solve, py::const_), py::arg("request"))
                 .def("forward_kinematics",
                      [](const UrAnalyticIK& self, int agent, const Eigen::VectorXd& q) {
+                             return Eigen::Matrix4d(self.ForwardKinematics(agent, q).matrix());
+                     },
+                     py::arg("agent"), py::arg("q"));
+
+        py::class_<PandaArm>(goc_mpc, "PandaArm")
+                // world_T_base / hand_T_link as 4x4 homogeneous matrices.
+                .def(py::init([](const Eigen::Matrix4d& world_T_base, const Eigen::Matrix4d& hand_T_link,
+                                 const std::string& link, const Eigen::VectorXd& lower, const Eigen::VectorXd& upper) {
+                        return PandaArm{IsometryFrom(world_T_base), IsometryFrom(hand_T_link), link, lower, upper};
+                     }),
+                     py::arg("world_T_base"), py::arg("hand_T_link"), py::arg("link"), py::arg("lower"),
+                     py::arg("upper"))
+                .def_readonly("link", &PandaArm::link)
+                .def_readonly("lower", &PandaArm::lower)
+                .def_readonly("upper", &PandaArm::upper);
+        py::class_<PandaAnalyticIK, IkSolver, std::shared_ptr<PandaAnalyticIK>>(goc_mpc, "PandaAnalyticIK")
+                // Per agent id.
+                .def(py::init<std::map<int, PandaArm>, int>(), py::arg("arms"), py::arg("q7_samples") = 16)
+                .def_property_readonly("q7_samples", &PandaAnalyticIK::q7_samples)
+                .def("solve",
+                     [](const PandaAnalyticIK& self, int agent, const Eigen::Matrix4d& world_T_link,
+                        const Eigen::VectorXd& reference) {
+                             return self.Solve(agent, IsometryFrom(world_T_link), reference);
+                     },
+                     py::arg("agent"), py::arg("world_T_link"), py::arg("reference"))
+                .def("solve", py::overload_cast<const IkRequest&>(&PandaAnalyticIK::Solve, py::const_),
+                     py::arg("request"))
+                .def("forward_kinematics",
+                     [](const PandaAnalyticIK& self, int agent, const Eigen::VectorXd& q) {
                              return Eigen::Matrix4d(self.ForwardKinematics(agent, q).matrix());
                      },
                      py::arg("agent"), py::arg("q"));
