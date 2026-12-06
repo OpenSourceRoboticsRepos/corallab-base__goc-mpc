@@ -1,0 +1,3 @@
+<?xml version="1.0"?>
+<!-- OSRR stub placeholder: the real UR5e description lives in the unpublished corallab_assets package -->
+<robot name="ur5e_stub"><link name="base_link"/></robot>

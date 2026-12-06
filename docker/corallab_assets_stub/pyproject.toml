@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "corallab-assets"
+version = "0.0.0+osrr.stub"
+description = "Stub for the unpublished corallab_assets package (only ur5e/ur5e.urdf placeholder)."
+
+[tool.setuptools]
+packages = ["corallab_assets"]
+
+[tool.setuptools.package-data]
+corallab_assets = ["ur5e/*.urdf"]
